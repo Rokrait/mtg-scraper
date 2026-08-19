@@ -1,6 +1,6 @@
 # mtg
-Scrape data on MtG decks.
-
+Scrape data on MtG decks. 
+github inital project: https://github.com/mazz3rr/mtg , now forked to mtg-scraper:
 ### Update
 
 TMNT almost killed this project.
