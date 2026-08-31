@@ -1,5 +1,196 @@
 # mtg
 Scrape data on MtG decks. 
+
+## eBay MTG auctions
+
+The optional `ebay/` addition reuses the generic eBay listing scraper and
+adds an MTG-specific watchlist entry point. The starter TCG watchlist is
+configured in [`ebay/watchlists.txt`](ebay/watchlists.txt):
+
+```text
+TCG https://www.ebay.de/mye/myebay/watchlist?custom_list_id=WATCH_LIST&filter=listing_status:ACTIVE,category:2536.EBAY-DE
+```
+
+Create a project virtual environment first. This avoids Homebrew's
+`externally-managed-environment` restriction and keeps the eBay dependencies
+out of the system Python:
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r ebay/requirements.txt
+python -m playwright install chromium
+```
+
+Log in once, then scrape the active TCG watchlist:
+
+```bash
+python ebay/mtg_ebay_scraper.py --login
+python ebay/mtg_ebay_scraper.py
+```
+
+If you do not want to activate the environment, replace `python` above with
+`.venv/bin/python`.
+
+Each listing is kept in `ebay/data/` and its photographs are published as
+`../vision/open/<item_id>/1.jpg`, with `ebay.json` containing the listing
+metadata. The vision project can then process all fetched auctions:
+
+```bash
+cd ../vision
+python run_multiple_auctions.py open
+```
+
+Use `python ebay/mtg_ebay_scraper.py --force` to refresh already scraped
+listings. Additional labelled watchlists can be supplied with
+`--watchlists FILE`; the generic entry point remains available as
+`python ebay/ebay_scraper.py` for non-MTG eBay datasets.
+
+## MTGDecks.net scraping (Cloudflare-protected)
+
+[`scripts/scrape_mtgdecks.py`](scripts/scrape_mtgdecks.py) scrapes paper
+tournament decks from [MTGDecks.net](https://mtgdecks.net) — **tabletop only**
+(discovery uses the site's `platform:tabletop` filter, so MTGO/Arena events are
+excluded). The site sits behind Cloudflare, so the scraper reuses a persistent
+Chrome profile (`var/mtgdecks_profile/`) that holds your login session, real
+browsing history and the Cloudflare clearance cookie. All commands are run from
+the repo root; the script works from any directory.
+
+Prerequisites: a virtual environment with the project dependencies
+(`selenium`, `playwright`, ...) and Chrome installed:
+
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+```
+
+### One-time auth setup (in this order)
+
+There are two ways to get an authenticated profile. **Copy-profile** (2a) is
+the reliable one: Cloudflare flags freshly spawned automated browsers, so
+running with a copy of your real Chrome profile (real cookies, real history)
+works where the automated login often loops on the "Verify you are human"
+checkbox.
+
+#### 1. Clear any old profile (recommended before re-authenticating)
+
+```bash
+.venv/bin/python scripts/scrape_mtgdecks.py --reset-profile
+```
+
+Deletes `var/mtgdecks_profile/` so you start from a clean state.
+
+#### 2a. Recommended: copy your real Chrome profile
+
+1. In your **normal Chrome**: open <https://mtgdecks.net/users/users/login>,
+   let any Cloudflare check pass and log in.
+2. Quit Chrome completely.
+3. Copy the profile into the scraper:
+
+   ```bash
+   .venv/bin/python scripts/scrape_mtgdecks.py --copy-profile
+   ```
+
+   This copies `~/Library/Application Support/Google/Chrome` (minus caches)
+   into `var/mtgdecks_profile/`. The scraper then runs with your real login
+   session and Cloudflare clearance.
+
+#### 2b. Alternative: log in through the scraper
+
+```bash
+.venv/bin/python scripts/scrape_mtgdecks.py --login
+```
+
+Opens **real Chrome** (driven by Playwright, not Selenium — ChromeDriver's
+automation fingerprint gets blocked) on the persistent profile, warms the
+profile up by visiting regular sites (Google, Wikipedia, tagesspiegel.de,
+welt.de, n-tv.de, ...), then automatically opens the MTGDecks login page.
+Log in in the browser window and press Enter in the terminal to verify.
+
+Inside the `--login` prompt:
+
+| Input   | Action                                                                 |
+|:--------|:-----------------------------------------------------------------------|
+| Enter   | verify the login state; loops with hints if not logged in yet          |
+| `r`     | delete the profile and reopen Chrome with a fresh browser identity     |
+| `q`     | abort — any login done so far is already saved in the profile          |
+
+If Cloudflare shows "Sorry, you have been blocked": press `r` for a fresh
+identity, or wait for the block to expire and press Enter again.
+
+#### 3. Verify the session
+
+```bash
+.venv/bin/python scripts/scrape_mtgdecks.py --check-auth
+```
+
+Opens the same real-Chrome browser that scraping uses and checks that
+Cloudflare lets it through. Exit code `0` = browser passes (scraping will
+work); `1` = challenge/blocked (fix per the troubleshooting section below).
+The MTGDecks login itself is optional — a visible real-Chrome window passes
+Cloudflare even logged out, but a logged-in session keeps Cloudflare friendlier.
+
+### Scraping (what comes after login)
+
+```bash
+.venv/bin/python scripts/scrape_mtgdecks.py --formats modern,commander --limit 10
+```
+
+One visible Chrome window opens and is reused for the whole run (Cloudflare
+challenge-loops headless browsers, so visible is the default).
+
+Options:
+
+* `--formats` — comma-separated formats: `modern`, `commander`, `pioneer`,
+  `legacy`, `vintage`, `pauper`, `standard`
+* `--limit` — max decks per format (default 10; `0` = all decks)
+* `--max-age-days` — only consider tournaments newer than this many days
+  (e.g. `730` = the last 2 years; default = no cutoff)
+* `--tournaments` — scrape only the first N (newest) tournaments per format,
+  with all their decks (default 0 = keep going until `--limit`)
+* `--max-decks` — max decks scraped per tournament. Default `0` = automatic,
+  tiered by tournament size: 16 or fewer decks → all of them, then 16 (≤32
+  decks), 32 (≤80), 64 (≤180), 128 (≤380), 256 (≤800), 512 (≤1500), 1024
+  (2048+ deck events). Negative = no cap; positive `N` = fixed cap of N decks
+* `--pages` — max tournament listing pages per format (default 0 = keep paging
+  until the listing runs out or `--max-age-days` is reached)
+* `--delay` — seconds to wait between deck fetches **and** when switching to
+  the next tournament (default 5; raise it if Cloudflare blocks come back)
+* `--headless` — run scraping without a browser window (Cloudflare may
+  challenge-loop headless Chrome; use only if visible fails)
+
+Example — all decks of the 2 newest Modern tournaments:
+
+```bash
+.venv/bin/python scripts/scrape_mtgdecks.py --formats modern --tournaments 2 --limit 0
+```
+
+Example — all decks of the last 2 years of Modern tournaments (tiered cap each):
+
+```bash
+.venv/bin/python scripts/scrape_mtgdecks.py --formats modern --max-age-days 730 --limit 0
+```
+
+Outputs:
+
+* `var/output/decks/<format>/<tournament>/` — one `.json` file per deck
+  (metadata + decklist), grouped by format and tournament, e.g.
+  `var/output/decks/modern/Mont_Weekly_Modern_Mont_CardShop_268050/`
+* `var/output/deckdb_mtgdecks.jsonl` — one JSON line per deck (deck DB dump)
+
+### Troubleshooting
+
+* `--check-auth` says "session blocked by a Cloudflare challenge" → run
+  `--login` and solve the check, or redo the copy-profile flow.
+* "Sorry, you have been blocked" during login or scraping → the browser's
+  identity is blocked. `--reset-profile`, then redo 2a (or 2b). If it
+  persists, wait for the block to expire and raise `--delay`.
+* "Chrome is currently using profile ..." → a Chrome window (yours or the
+  scraper's) still has the profile open — close it and retry.
+* The login page never appears after warm-up / tabs close themselves →
+  extensions in the copied profile are closing the automated tabs; retry,
+  or disable extensions in the copied profile.
+
 github inital project: https://github.com/mazz3rr/mtg , now forked to mtg-scraper:
 ### Update
 

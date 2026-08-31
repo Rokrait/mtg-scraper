@@ -657,8 +657,8 @@ class Deck:
             *sorted(playsets.values(), key=lambda l: l[0].name))]
 
         if (len(self.maindeck) + len(commanders)) < self.MIN_MAINDECK_SIZE:
-            raise InvalidDeck(
-                f"Invalid deck size: {len(self.maindeck) + len(commanders)} "
+            _log.warning(
+                f"Deck size below usual minimum: {len(self.maindeck) + len(commanders)} "
                 f"< {self.MIN_MAINDECK_SIZE}")
 
         self._sideboard = []

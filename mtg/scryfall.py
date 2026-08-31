@@ -15,6 +15,8 @@
     @author: mazz3rr
 
 """
+import asyncio
+import concurrent.futures
 import itertools
 import json
 import logging
@@ -92,6 +94,7 @@ MULTIFACE_LAYOUTS = (
     'double_faced_token',
     'flip',
     'modal_dfc',
+    'prepare',
     'reversible_card',
     'split',
     'transform'
@@ -1320,6 +1323,24 @@ def _cache_cards() -> None:
         _collector_numbers_cache[(card.set, card.collector_number)] = card
 
 
+def _scrython_call(call: Callable):
+    """Run a scrython call in a worker thread with its own asyncio event loop.
+
+    scrython spins up its own asyncio event loop, which fails when another loop
+    (e.g. Playwright's sync driver) is already running in the current thread.
+    """
+    def _run():
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        try:
+            return call()
+        finally:
+            loop.close()
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+        return executor.submit(_run).result()
+
+
 @lru_cache(maxsize=None)
 def query_api_for_card(card_name: str, foreign=False) -> Card | None:
     """Query Scryfall API for a card designated by provided name.
@@ -1328,26 +1349,31 @@ def query_api_for_card(card_name: str, foreign=False) -> Card | None:
     try:
         try:
             throttle(API_QUERY_THROTTLE)
-            result = scrython.cards.Search(q=f"!{card_name}", include_multilingual=foreign).data()
+            result = _scrython_call(
+                lambda: scrython.cards.Search(
+                    q=f"!{card_name}", include_multilingual=foreign).data())
         except (scrython.foundation.ScryfallError, ContentTypeError):
             result = None
         if not result:
             throttle(API_QUERY_THROTTLE)
             try:
-                result = scrython.cards.Search(q=card_name, include_multilingual=foreign).data()
+                result = _scrython_call(
+                    lambda: scrython.cards.Search(
+                        q=card_name, include_multilingual=foreign).data())
             except (scrython.foundation.ScryfallError, ContentTypeError):
                 result = None
             if not result :
                 throttle(API_QUERY_THROTTLE)
                 try:
-                    result = scrython.cards.Named(fuzzy=card_name)
+                    result = _scrython_call(lambda: scrython.cards.Named(fuzzy=card_name))
                     return Card(dict(result.scryfallJson))
                 except (scrython.foundation.ScryfallError, ContentTypeError):
                     result = None
                 if not result:
                     throttle(API_QUERY_THROTTLE)
                     try:
-                        result = scrython.cards.Named(fuzzy=unidecode(card_name))
+                        result = _scrython_call(
+                            lambda: scrython.cards.Named(fuzzy=unidecode(card_name)))
                         return Card(dict(result.scryfallJson))
                     except (scrython.foundation.ScryfallError, ContentTypeError):
                         return None

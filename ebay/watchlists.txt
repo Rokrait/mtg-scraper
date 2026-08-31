@@ -1,0 +1,2 @@
+# MTG eBay watchlists. Add one optional label before each URL.
+TCG https://www.ebay.de/mye/myebay/watchlist?custom_list_id=WATCH_LIST&filter=listing_status:ACTIVE,category:2536.EBAY-DE

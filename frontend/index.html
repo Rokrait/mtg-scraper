@@ -1,0 +1,476 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MTG Deck DB</title>
+<style>
+:root {
+  --bg: #101418;
+  --panel: #191e24;
+  --panel2: #20272e;
+  --border: #2c3540;
+  --text: #e6e9ec;
+  --dim: #8a97a3;
+  --accent: #d4a017;
+  --modern: #3d7bb3;
+  --duel: #b3506e;
+  --commander: #6a4fb3;
+  --paper: #2e8b57;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  font-family: -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  background: var(--bg);
+  color: var(--text);
+}
+header {
+  position: sticky; top: 0; z-index: 10;
+  background: rgba(16,20,24,.92); backdrop-filter: blur(6px);
+  border-bottom: 1px solid var(--border);
+  padding: 14px 24px;
+  display: flex; align-items: center; gap: 20px; flex-wrap: wrap;
+}
+header h1 { font-size: 18px; margin: 0; font-weight: 700; letter-spacing: .4px; }
+header h1 span { color: var(--accent); }
+.stats { color: var(--dim); font-size: 13px; }
+.controls { display: flex; gap: 10px; margin-left: auto; flex-wrap: wrap; }
+.controls select, .controls input {
+  background: var(--panel2); color: var(--text);
+  border: 1px solid var(--border); border-radius: 6px;
+  padding: 6px 10px; font-size: 13px;
+}
+.controls input { width: 220px; }
+label.toggle { display: flex; align-items: center; gap: 6px; font-size: 13px; color: var(--dim); cursor: pointer; }
+main { padding: 20px 24px; }
+.deck-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+  gap: 14px;
+}
+.deck-card {
+  background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+  padding: 14px 16px; cursor: pointer; transition: transform .08s ease, border-color .08s ease;
+}
+.deck-card:hover { transform: translateY(-2px); border-color: #45525f; }
+.deck-card .row1 { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+.deck-card h3 { margin: 0; font-size: 15px; flex: 1; }
+.chip {
+  font-size: 11px; font-weight: 600; border-radius: 20px; padding: 2px 9px;
+  letter-spacing: .4px; text-transform: uppercase;
+}
+.chip.fmt-modern { background: rgba(61,123,179,.22); color: #7cb8ea; }
+.chip.fmt-duel { background: rgba(179,80,110,.22); color: #e08aa6; }
+.chip.fmt-commander { background: rgba(106,79,179,.22); color: #a994e0; }
+.chip.fmt-default { background: rgba(138,151,163,.18); color: var(--dim); }
+.chip.paper { background: rgba(46,139,87,.2); color: #6fcf97; }
+.chip.rank-minor { background: rgba(138,151,163,.18); color: var(--dim); }
+.chip.rank-regular { background: rgba(212,160,23,.2); color: #e8c96a; }
+.chip.rank-major { background: rgba(211,66,42,.22); color: #ec9a8a; }
+.chip.rank-1st { background: rgba(212,160,23,.35); color: #f5d97a; }
+.chip.rank-top { background: rgba(138,151,163,.3); color: #d7dee4; }
+.meta { color: var(--dim); font-size: 12.5px; line-height: 1.55; }
+.meta b { color: var(--text); font-weight: 600; }
+.event-name { color: var(--text); }
+.pips { display: inline-flex; gap: 2px; margin-left: 4px; vertical-align: middle; }
+.pip {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 15px; height: 15px; border-radius: 50%;
+  font-size: 9.5px; font-weight: 700; color: #0b0e11;
+  border: 1px solid rgba(255,255,255,.25); box-shadow: inset 0 0 0 1px rgba(0,0,0,.4);
+}
+.pip.big { width: 17px; height: 17px; font-size: 10.5px; }
+.pip-num {
+  background: #cdd3d9 !important; color: #101418; border-radius: 5px; width: auto; padding: 0 3px;
+  font-size: 10px;
+}
+.pip-phy { background: #b48ea2 !important; }
+.empty { color: var(--dim); padding: 40px; text-align: center; }
+/* hierarchy views */
+.fmt-title {
+  font-size: 15px; font-weight: 700; text-transform: uppercase; letter-spacing: .8px;
+  color: var(--accent); margin: 20px 0 10px;
+}
+.fmt-title:first-child { margin-top: 0; }
+.tournament-card {
+  background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+  padding: 14px 16px; cursor: pointer; transition: transform .08s ease, border-color .08s ease;
+}
+.tournament-card:hover { transform: translateY(-2px); border-color: #45525f; }
+.tournament-card .row1 { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+.tournament-card h3 { margin: 0; font-size: 15px; flex: 1; }
+.back-row { margin-bottom: 12px; }
+.back {
+  background: var(--panel2); color: var(--text); border: 1px solid var(--border);
+  border-radius: 6px; padding: 6px 12px; cursor: pointer; font-size: 13px;
+}
+.back:hover { border-color: #45525f; }
+.view-title { font-size: 16px; margin: 0 0 14px; font-weight: 700; }
+.view-title span { color: var(--dim); font-weight: 400; }
+/* modal */
+.overlay {
+  position: fixed; inset: 0; background: rgba(0,0,0,.6); z-index: 50;
+  display: flex; align-items: center; justify-content: center; padding: 20px;
+}
+.modal {
+  background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+  width: min(1080px, 100%); max-height: 88vh; display: flex; flex-direction: column;
+  overflow: hidden;
+}
+.modal-head {
+  padding: 16px 20px; border-bottom: 1px solid var(--border);
+  display: flex; align-items: center; gap: 10px;
+}
+.modal-head h2 { margin: 0; font-size: 17px; }
+.modal-head .close {
+  margin-left: auto; background: none; border: 1px solid var(--border); color: var(--dim);
+  border-radius: 6px; padding: 4px 12px; cursor: pointer; font-size: 13px;
+}
+.modal-head .close:hover { color: var(--text); }
+.modal-body { display: flex; overflow: auto; flex: 1; }
+.decklist-col { flex: 1.6; padding: 16px 20px; min-width: 0; }
+.meta-col {
+  flex: 1; padding: 16px 20px; border-left: 1px solid var(--border);
+  background: var(--panel2); font-size: 13px;
+}
+.meta-col h4 { margin: 0 0 8px; font-size: 12px; text-transform: uppercase; letter-spacing: .6px; color: var(--dim); }
+.meta-block { margin-bottom: 16px; }
+.meta-block .kv { display: flex; gap: 8px; margin: 3px 0; color: var(--dim); }
+.meta-block .kv b { color: var(--text); font-weight: 600; min-width: 84px; }
+.meta-block a { color: #7cb8ea; text-decoration: none; }
+.section-title {
+  font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: .8px;
+  color: var(--dim); margin: 14px 0 6px; display: flex; align-items: center; gap: 8px;
+}
+.section-title:first-child { margin-top: 0; }
+.section-title .count { color: var(--accent); }
+.card-row {
+  display: flex; align-items: center; gap: 8px; padding: 3px 4px; border-radius: 5px;
+  font-size: 13.5px; position: relative;
+}
+.card-row:hover { background: rgba(255,255,255,.05); }
+.card-row .qty { color: var(--accent); font-weight: 700; width: 22px; text-align: right; }
+.card-row .cname { flex: 1; }
+.card-row .ctype { color: var(--dim); font-size: 11.5px; }
+.card-row .setcode { color: var(--dim); font-size: 11px; font-family: ui-monospace, monospace; }
+.card-row .cprice { color: #6fcf97; font-size: 11.5px; }
+.card-row a { color: inherit; text-decoration: none; }
+.card-preview {
+  display: none; position: absolute; left: 102%; top: 0; z-index: 60;
+  width: 170px; border-radius: 9px; pointer-events: none;
+  box-shadow: 0 6px 24px rgba(0,0,0,.6);
+}
+.card-row:hover .card-preview { display: block; }
+.card-preview img { width: 100%; border-radius: 9px; display: block; }
+@media (max-width: 760px) {
+  .modal-body { flex-direction: column; }
+  .meta-col { border-left: none; border-top: 1px solid var(--border); }
+}
+</style>
+</head>
+<body>
+<header>
+  <h1>MTG <span>Deck DB</span></h1>
+  <div class="stats" id="stats"></div>
+  <div class="controls">
+    <label class="toggle"><input type="checkbox" id="paper-filter"> paper only</label>
+    <input id="search" type="search" placeholder="Search tournament, deck, player, card...">
+  </div>
+</header>
+<main>
+  <div class="deck-grid" id="deck-grid"></div>
+</main>
+<div id="modal-root"></div>
+
+<script>
+const MANA_COLORS = {W:'#f6f2d2', U:'#2e7ec7', B:'#1c1a1a', R:'#d84a3a', G:'#3f8a4f', C:'#c9c2b4', S:'#c9c2b4', P:'#c9c2b4'};
+const MANA_SYM = {W:'W', U:'U', B:'B', R:'R', G:'G', C:'◆', S:'S', P:'φ', X:'X', T:'T'};
+const SECTION_LABELS = {commander:'Commander', companion:'Companion', main:'Main deck', sideboard:'Sideboard'};
+const SECTION_ORDER = ['commander','companion','main','sideboard'];
+
+function escapeHtml(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function manaPips(cost, big=false) {
+  if (!cost) return '';
+  let html = '';
+  const re = /\{([^}]+)\}/g;
+  let m;
+  while ((m = re.exec(cost)) !== null) {
+    const sym = m[1];
+    if (MANA_COLORS[sym]) {
+      const label = MANA_SYM[sym];
+      const cls = big ? 'pip big' : 'pip';
+      html += `<span class="${cls}" style="background:${MANA_COLORS[sym]}">${escapeHtml(label)}</span>`;
+    } else if (/^[0-9]+$/.test(sym)) {
+      html += `<span class="pip pip-num ${big?'big':''}">${sym}</span>`;
+    } else {
+      html += `<span class="pip pip-num ${big?'big':''}">${escapeHtml(sym)}</span>`;
+    }
+  }
+  return `<span class="pips">${html}</span>`;
+}
+
+function colorPips(letters, big=false) {
+  if (!letters || !letters.length) return '';
+  return `<span class="pips">${letters.map(l =>
+    `<span class="pip ${big?'big':''}" style="background:${MANA_COLORS[l]||'#8a97a3'}">${escapeHtml(MANA_SYM[l]||l)}</span>`).join('')}</span>`;
+}
+
+function fmtChip(format) {
+  const cls = ['modern','duel','commander'].includes(format) ? `fmt-${format}` : 'fmt-default';
+  return `<span class="chip ${cls}">${escapeHtml(format || 'unknown')}</span>`;
+}
+
+function rankChip(rank) {
+  if (!rank) return '';
+  const cls = ['minor','regular','major'].includes(rank) ? `rank-${rank}` : 'rank-minor';
+  return `<span class="chip ${cls}">${escapeHtml(rank)}</span>`;
+}
+
+function finishChip(rank) {
+  if (!rank) return '';
+  const cls = rank === '1st' ? 'rank-1st' : 'rank-top';
+  return `<span class="chip ${cls}">${escapeHtml(rank)}</span>`;
+}
+
+function scryfallImageUrl(entry) {
+  return `https://api.scryfall.com/cards/${entry.set.toLowerCase()}/${entry.collector_number}?format=image&version=normal`;
+}
+function scryfallPageUrl(entry) {
+  return `https://scryfall.com/card/${entry.set.toLowerCase()}/${entry.collector_number}`;
+}
+
+let DECKS = [];
+let view = { type: 'home' };  // or { type: 'tournament', fmt, key }
+
+async function loadDecks() {
+  try {
+    DECKS = await (await fetch('/api/decks')).json();
+  } catch (e) {
+    document.getElementById('deck-grid').innerHTML = `<div class="empty">Failed to load /api/decks: ${escapeHtml(e)}</div>`;
+    return;
+  }
+  render();
+}
+
+function groupByFormatTournament() {
+  const map = {};
+  for (const d of DECKS) {
+    const fmt = d.format || 'unknown';
+    const key = (d.event && d.event.name) || '(no event)';
+    (map[fmt] = map[fmt] || {});
+    (map[fmt][key] = map[fmt][key] || []).push(d);
+  }
+  return map;
+}
+
+function statsText() {
+  const byFmt = groupByFormatTournament();
+  const tournaments = Object.values(byFmt).reduce((n, t) => n + Object.keys(t).length, 0);
+  const parts = Object.entries(byFmt).sort((a,b)=>a[0].localeCompare(b[0]))
+    .map(([f, t]) => `${f}: ${Object.values(t).reduce((n, a) => n + a.length, 0)}`);
+  return `${DECKS.length} decks · ${tournaments} tournaments · ${parts.join(' · ')}`;
+}
+
+function deckMatches(deck, q, format, paperOnly) {
+  if (format && deck.format !== format) return false;
+  if (paperOnly && !deck.paper) return false;
+  if (!q) return true;
+  const hay = [
+    deck.name, deck.author, deck.commander, deck.partner_commander,
+    deck.event && deck.event.name,
+    ...(deck.entries || []).map(e => e.name),
+  ].join(' ').toLowerCase();
+  return q.split(/\s+/).every(w => hay.includes(w));
+}
+
+function deckCardHtml(deck) {
+  const ev = deck.event || {};
+  const date = ev.date ? ` · ${ev.date}` : '';
+  const players = ev.players ? `<b>${ev.players} players</b> · ` : '';
+  const place = ev.place ? `<b>${escapeHtml(ev.place)}</b> · ` : '';
+  const price = deck.total_price_usd != null
+    ? ` · <b>$${Number(deck.total_price_usd).toFixed(2)}</b>` : '';
+  const finish = deck.rank
+    ? `${finishChip(deck.rank)} ${deck.record ? `<span class="meta">(${escapeHtml(deck.record)}) ${deck.win_pct != null ? deck.win_pct + '%' : ''}</span>` : ''}` : '';
+  const spiciness = deck.spiciness != null ? ` · spicy ${deck.spiciness}%` : '';
+  const commander = deck.commander
+    ? `<div class="meta"><b>${escapeHtml(deck.commander)}</b>${colorPips(deck.color_identity)}</div>` : '';
+  return `
+  <div class="deck-card" data-idx="${DECKS.indexOf(deck)}">
+    <div class="row1">
+      <h3>${escapeHtml(deck.name)} ${colorPips(deck.colors)}</h3>
+      ${fmtChip(deck.format)}
+      ${deck.paper ? '<span class="chip paper">paper</span>' : ''}
+      ${deck.rank ? finishChip(deck.rank) : rankChip(ev.rank)}
+    </div>
+    ${commander}
+    <div class="meta">${place}${players}<span class="event-name">${escapeHtml(ev.name || '')}</span>${date}${price}</div>
+    <div class="meta">${escapeHtml(deck.author || '')}${deck.archetype ? ` · ${escapeHtml(deck.archetype)}` : ''}${spiciness}${deck.theme ? ` · ${escapeHtml(deck.theme)}` : ''}</div>
+    ${finish ? `<div class="meta">${finish}</div>` : ''}
+  </div>`;
+}
+
+function tournamentCardHtml(fmt, key, decks) {
+  const ev = decks[0].event || {};
+  const date = ev.date ? ` · ${ev.date}` : '';
+  const players = ev.players ? `<b>${ev.players} players</b>` : '';
+  const level = ev.level ? ` · level ${ev.level}` : '';
+  return `
+  <div class="tournament-card" data-fmt="${escapeHtml(fmt)}" data-key="${escapeHtml(key)}">
+    <div class="row1"><h3>${escapeHtml(key)}</h3><span class="chip fmt-default">${decks.length} decks</span></div>
+    <div class="meta">${players}${date}${level}</div>
+  </div>`;
+}
+
+function renderHome() {
+  const q = document.getElementById('search').value.trim().toLowerCase();
+  const paperOnly = document.getElementById('paper-filter').checked;
+  const byFmt = groupByFormatTournament();
+  let html = '';
+  for (const fmt of Object.keys(byFmt).sort()) {
+    const cards = Object.entries(byFmt[fmt])
+      .filter(([key, decks]) =>
+        (paperOnly ? decks.some(d => d.paper) : true) &&
+        (!q || key.toLowerCase().includes(q) || decks.some(d => deckMatches(d, q, null, false))))
+      .sort(([, a], [, b]) => ((b[0].event && b[0].event.date) || '').localeCompare((a[0].event && a[0].event.date) || ''))
+      .map(([key, decks]) => tournamentCardHtml(fmt, key, decks)).join('');
+    if (cards) html += `<div class="fmt-title">${escapeHtml(fmt)}</div><div class="deck-grid">${cards}</div>`;
+  }
+  document.getElementById('stats').textContent = statsText();
+  document.getElementById('deck-grid').innerHTML =
+    html || '<div class="empty">No tournaments match the current filters.</div>';
+}
+
+function renderTournament(fmt, key) {
+  const q = document.getElementById('search').value.trim().toLowerCase();
+  const paperOnly = document.getElementById('paper-filter').checked;
+  const decks = ((groupByFormatTournament()[fmt] || {})[key] || [])
+    .filter(d => deckMatches(d, q, null, paperOnly))
+    .sort((a, b) => ((b.event && b.event.date) || '').localeCompare((a.event && a.event.date) || ''));
+  document.getElementById('stats').textContent = `${decks.length} deck(s) · ${fmt} · ${key}`;
+  const grid = document.getElementById('deck-grid');
+  grid.innerHTML = `
+    <div class="back-row" style="grid-column: 1/-1"><button class="back" id="back-btn">← All tournaments</button></div>
+    <div class="view-title" style="grid-column: 1/-1">${escapeHtml(fmt)} <span>·</span> ${escapeHtml(key)}</div>` +
+    (decks.length ? decks.map(deckCardHtml).join('') : '<div class="empty" style="grid-column: 1/-1">No decks match the current filters.</div>');
+}
+
+function render() {
+  if (view.type === 'tournament') renderTournament(view.fmt, view.key);
+  else renderHome();
+}
+
+function cardRowHtml(entry) {
+  const img = `<div class="card-preview"><img loading="lazy" data-src="${scryfallImageUrl(entry)}" alt=""></div>`;
+  const price = entry.price_paper != null
+    ? ` <span class="cprice">$${Number(entry.price_paper).toFixed(2)}</span>` : '';
+  return `
+  <div class="card-row">
+    <span class="qty">${entry.quantity}x</span>
+    ${img}
+    <span class="cname"><a href="${scryfallPageUrl(entry)}" target="_blank" rel="noopener">${escapeHtml(entry.name)}</a> ${manaPips(entry.mana_cost)}</span>
+    <span class="ctype">${escapeHtml(entry.type_line || '')}</span>
+    <span class="setcode">${escapeHtml(entry.set)}·${escapeHtml(entry.collector_number)}</span>${price}
+  </div>`;
+}
+
+function deckDetailHtml(deck) {
+  const ev = deck.event || {};
+  const sections = {};
+  for (const e of deck.entries || []) (sections[e.section] = sections[e.section] || []).push(e);
+  const lists = SECTION_ORDER
+    .filter(s => sections[s] && sections[s].length)
+    .map(s => {
+      const total = sections[s].reduce((n,e) => n + e.quantity, 0);
+      return `<div class="section-title">${SECTION_LABELS[s]} <span class="count">${total}</span></div>` +
+        sections[s].map(cardRowHtml).join('');
+    }).join('');
+
+  const metaRows = [
+    ['Format', `${fmtChip(deck.format)}`],
+    ['Played', deck.paper ? '<span class="chip paper">paper</span>' : 'online'],
+    ['Deck name', deck.name],
+    ['Player', deck.author],
+    ['Finish', deck.rank ? `${finishChip(deck.rank)}` : null],
+    ['Record', deck.record],
+    ['Win rate', deck.win_pct != null ? `${deck.win_pct}%` : null],
+    ['Event', ev.name],
+    ['Place', ev.place],
+    ['Tournament size', ev.players ? `${ev.players} players` : null],
+    ['Tournament level', ev.rank ? `${rankChip(ev.rank)}` : (ev.level || null)],
+    ['Play mode', ev.play_mode],
+    ['Date', ev.date],
+    ['Event source', ev.source],
+    ['Deck source', deck.source],
+    ['Archetype', deck.archetype],
+    ['Spiciness', deck.spiciness != null ? `${deck.spiciness}%` : null],
+    ['Theme', deck.theme],
+    ['Colors', colorPips(deck.colors, true)],
+    ['Color identity', colorPips(deck.color_identity, true)],
+    ['Avg CMC', deck.avg_cmc != null ? Number(deck.avg_cmc).toFixed(2) : null],
+    ['Total price', deck.total_price_usd != null ? `$${Number(deck.total_price_usd).toFixed(2)}` : null],
+    ['Total price (MTGO)', deck.total_price_mtgo != null ? `${Number(deck.total_price_mtgo).toFixed(2)} tix` : null],
+    ['Avg card price', deck.avg_price_usd != null ? `$${Number(deck.avg_price_usd).toFixed(2)}` : null],
+  ].filter(([,v]) => v !== undefined && v !== null && v !== '')
+   .map(([k,v]) => `<div class="kv"><b>${escapeHtml(k)}</b><span>${v}</span></div>`).join('');
+
+  const urlLink = deck.url
+    ? `<div class="kv"><b>Link</b><a href="${escapeHtml(deck.url)}" target="_blank" rel="noopener">${escapeHtml(deck.url)}</a></div>` : '';
+
+  return `
+  <div class="overlay" id="overlay">
+    <div class="modal">
+      <div class="modal-head">
+        <h2>${escapeHtml(deck.name)} ${colorPips(deck.colors)}</h2>
+        ${fmtChip(deck.format)}
+        ${deck.paper ? '<span class="chip paper">paper</span>' : ''}
+        <button class="close" id="modal-close">Close</button>
+      </div>
+      <div class="modal-body">
+        <div class="decklist-col">${lists}</div>
+        <div class="meta-col">
+          <div class="meta-block"><h4>Attributes</h4>${metaRows}</div>
+          <div class="meta-block"><h4>Source</h4>${urlLink}</div>
+        </div>
+      </div>
+    </div>
+  </div>`;
+}
+
+function openDeck(deck) {
+  const root = document.getElementById('modal-root');
+  root.innerHTML = deckDetailHtml(deck);
+  const close = () => root.innerHTML = '';
+  document.getElementById('modal-close').addEventListener('click', close);
+  document.getElementById('overlay').addEventListener('click', e => { if (e.target.id === 'overlay') close(); });
+  document.addEventListener('keydown', function onKey(e) { if (e.key === 'Escape') { close(); document.removeEventListener('keydown', onKey); } });
+  attachPreviews(root);
+}
+
+function attachPreviews(root) {
+  for (const img of root.querySelectorAll('.card-preview img')) {
+    img.addEventListener('mouseenter', () => {
+      if (!img.src) img.src = img.dataset.src;
+    }, { once: true });
+  }
+}
+
+document.getElementById('deck-grid').addEventListener('click', e => {
+  const back = e.target.closest('#back-btn');
+  if (back) { view = { type: 'home' }; render(); return; }
+  const tc = e.target.closest('.tournament-card');
+  if (tc) { view = { type: 'tournament', fmt: tc.dataset.fmt, key: tc.dataset.key }; render(); return; }
+  const card = e.target.closest('.deck-card');
+  if (card) openDeck(DECKS[+card.dataset.idx]);
+});
+document.getElementById('search').addEventListener('input', render);
+document.getElementById('paper-filter').addEventListener('change', render);
+
+loadDecks();
+</script>
+</body>
+</html>

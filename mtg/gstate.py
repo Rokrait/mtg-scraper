@@ -107,6 +107,15 @@ class UrlsStateManager(_Singleton):
     def failed_count(self) -> int:
         return sum(len(v) for v in self._failed.values())
 
+    @property
+    def interrupted(self) -> bool:
+        return self.__interrupted
+
+    @interrupted.setter
+    @type_checker(bool, is_method=True)
+    def interrupted(self, value: bool) -> None:
+        self.__interrupted = value
+
     def _get_scraped(self, channel_id: str, video_id="") -> set[str]:
         if channel_id and video_id:
             return self._scraped.get(f"{channel_id}/{video_id}", set())
@@ -149,6 +158,7 @@ class UrlsStateManager(_Singleton):
         self.ignore_failed = False
         self.ignore_scraped, self.ignore_scraped_within_current_video = False, False
         self._initial_failed_count = 0
+        self.interrupted = False  # graceful Ctrl+C stop requested mid-scrape
 
     # used by URL-based scrapers
     def add_scraped(self, url: str) -> None:

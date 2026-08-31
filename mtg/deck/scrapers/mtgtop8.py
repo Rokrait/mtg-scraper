@@ -59,8 +59,11 @@ class MtgTop8DeckScraper(DeckScraper):
             self._metadata["name"] = name.strip()
         fmt_tag = self._soup.find("div", class_="meta_arch")
         self._update_fmt(fmt_tag.text.strip().lower())
+        star_imgs = [i for i in fmt_tag.find_all("img") if "star" in i.attrs.get("src", "")]
         with contextlib.suppress(IndexError):
-            self._metadata["event"]["rank"] = EVENT_RANKS[len(fmt_tag.find_all("img")) - 1]
+            self._metadata["event"]["rank"] = EVENT_RANKS[len(star_imgs) - 1]
+        if play_img := fmt_tag.find("img", src=lambda s: s and "/online/" in s):
+            self._metadata["event"]["play_mode"] = play_img.attrs.get("title", "").lower()
         players_date_text = self._soup.find('div', style='margin-bottom:5px;').text.strip()
         if "-" in players_date_text:
             players_text, date_text = players_date_text.split("-", maxsplit=1)

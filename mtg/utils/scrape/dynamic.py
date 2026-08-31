@@ -48,7 +48,9 @@ def fetch_dynamic_soup(
         scroll_down_delay=0.0,
         scroll_down_times=SCROLL_DOWN_TIMES,
         headers: dict[str, str] | None = None,
-        timeout=SELENIUM_TIMEOUT) -> tuple[BeautifulSoup, BeautifulSoup | None, str | None]:
+        timeout=SELENIUM_TIMEOUT,
+        options=None,
+        retry_on_challenge=False) -> tuple[BeautifulSoup, BeautifulSoup | None, str | None]:
     """Return BeautifulSoup object(s) from dynamically rendered page source at ``url`` using
     Selenium WebDriver that waits for presence of an element specified by ``xpath``.
 
@@ -79,13 +81,17 @@ def fetch_dynamic_soup(
         scroll_down_times: times the scroll down is performed (before going to the end)
         headers: optionally, request headers to inject
         timeout: timeout used in attempted actions (consent timeout is halved)
+        options: optionally, selenium.webdriver.chrome.options.Options for the Chrome driver
+            (e.g. to reuse a persistent user profile with login cookies)
+        retry_on_challenge: if True, wait for a Cloudflare-like challenge page to pass
+            before locating the main element
 
     Returns:
         tuple of: BeautifulSoup object from dynamically loaded page source, second such object (if
         the located element was clicked), clipboard content (if copy-to-clipboard element was
         clicked)
     """
-    with webdriver.Chrome() as driver:
+    with webdriver.Chrome(options=options) as driver:
         _log.info(f"Webdriving using Chrome to: '{url}'...")
 
         if headers:
@@ -96,6 +102,15 @@ def fetch_dynamic_soup(
             driver.execute_cdp_cmd("Network.enable", {})
 
         driver.get(url)
+
+        if retry_on_challenge and _is_challenge(driver):
+            _log.info("Challenge page detected. Waiting for it to pass...")
+            for _ in range(12):  # wait up to ~60s
+                time.sleep(5)
+                if not _is_challenge(driver):
+                    break
+            else:
+                raise TimeoutException("Challenge page did not pass")
 
         if consent_xpath:
             if wait_for_consent_disappearance:
@@ -129,6 +144,14 @@ def fetch_dynamic_soup(
             clipboard = click_for_clipboard(driver, clipboard_xpath)
 
         return soup, soup2, clipboard
+
+
+def _is_challenge(driver: WebDriver) -> bool:
+    """True if the current page is a Cloudflare-like bot challenge."""
+    title = driver.title.lower()
+    if "attention required" in title or "just a moment" in title:
+        return True
+    return bool(driver.find_elements(By.XPATH, "//iframe[contains(@src,'challenges.cloudflare.com')]"))
 
 
 @timed("fetching JSON with Selenium")

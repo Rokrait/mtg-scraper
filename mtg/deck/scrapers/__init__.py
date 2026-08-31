@@ -7,7 +7,9 @@
     @author: mazz3rr
 
 """
+import contextlib
 import logging
+import signal as _signal
 from abc import abstractmethod
 from dataclasses import dataclass
 from typing import Self, Type
@@ -151,6 +153,9 @@ class DeckScraper(NestedDeckParser):
     """
     _REGISTRY: set[Type[Self]] = set()
     SELENIUM_PARAMS = {}
+    SELENIUM_OPTIONS = None
+    RETRY_ON_CHALLENGE = False
+    FETCHER = staticmethod(fetch_dynamic_soup)  # dynamic-soup fetcher used when SELENIUM_PARAMS is set
     THROTTLING = Throttling(0.6, 0.15)
     API_URL_TEMPLATE = ""
     HEADERS = None
@@ -196,9 +201,12 @@ class DeckScraper(NestedDeckParser):
 
     def _fetch_soup(self) -> None:
         if self.SELENIUM_PARAMS:
+            options = self.SELENIUM_OPTIONS() if callable(self.SELENIUM_OPTIONS) \
+                else self.SELENIUM_OPTIONS
             try:
-                self._soup, _, self._clipboard = fetch_dynamic_soup(
-                    self.url, **self.SELENIUM_PARAMS)
+                self._soup, _, self._clipboard = self.FETCHER(
+                    self.url, **self.SELENIUM_PARAMS,
+                    options=options, retry_on_challenge=self.RETRY_ON_CHALLENGE)
             except TimeoutException as te:
                 raise ScrapingError(
                     self._selenium_timeout_msg, scraper=type(self), url=self.url) from te
@@ -283,6 +291,16 @@ class DeckScraper(NestedDeckParser):
         """
         register_type(cls._REGISTRY, scraper_type, cls)
         return scraper_type
+
+    @staticmethod
+    def on_scrape_interrupt() -> None:
+        """Reset any stateful fetcher broken by a Ctrl+C before the final retry attempt.
+
+        A KeyboardInterrupt delivered mid-Playwright/Selenium call can kill the driver
+        connection's dispatcher fiber; scrapers using such fetchers should override this
+        to tear it down so the interrupted deck can be re-fetched one more time.
+        """
+        pass
 
     @classmethod
     def from_url(cls, url: str, metadata: Json | None = None) -> Self | None:
@@ -470,6 +488,8 @@ class DeckUrlsContainerScraper(ContainerScraper):
     def _process_deck_urls(self) -> list[Deck]:
         decks = []
         for i, deck_url in enumerate(self._deck_urls, start=1):
+            if self._urls_manager.interrupted:
+                break
             if deck_url in (self.url, self.url + "/"):
                 _log.warning("Scraping container URL as deck URL detected. Skipping...")
                 continue  # avoid scraping self in infinite loop
@@ -482,11 +502,29 @@ class DeckUrlsContainerScraper(ContainerScraper):
             elif self._urls_manager.is_failed(sanitized_deck_url):
                 _log.info(f"Skipping already failed deck URL: {sanitized_deck_url!r}...")
             else:
-                throttle(*self.THROTTLING)
+                try:
+                    throttle(*self.THROTTLING)
+                except KeyboardInterrupt:
+                    _log.info("Interrupted while waiting — stopping before the next deck")
+                    self._urls_manager.interrupted = True
+                    break
                 _log.info(f"Scraping deck {i}/{len(self._deck_urls)}...")
                 deck = None
                 try:
                     deck = scraper.scrape()
+                except KeyboardInterrupt:
+                    _log.info(
+                        "Ctrl+C received mid-scrape — finishing the current deck, then "
+                        "stopping (Ctrl+C is ignored until it completes)")
+                    previous = _signal.signal(_signal.SIGINT, _signal.SIG_IGN)
+                    try:
+                        with contextlib.suppress(BaseException):
+                            scraper.on_scrape_interrupt()
+                        with contextlib.suppress(Exception):
+                            deck = scraper.scrape()
+                    finally:
+                        _signal.signal(_signal.SIGINT, previous)
+                    self._urls_manager.interrupted = True
                 except ElementClickInterceptedException:
                     _log.warning("Unable to click on a deck link with Selenium. Skipping...")
                     self._urls_manager.add_failed(sanitized_deck_url)
