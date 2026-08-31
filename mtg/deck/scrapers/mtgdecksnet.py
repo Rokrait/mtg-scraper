@@ -572,7 +572,7 @@ def _parse_deck_header(soup) -> dict:
         data["name"] = name_part.strip()
         author_part, _, rest = rest.partition("—")
         data["author"] = author_part.strip()
-    if match := re.search(r"(\d+\w{2})\s*\(([\d\s\-]*)\)\s*(\d+)%", text):
+    if match := re.search(r"(?:MTG\s+)?(\d+\w{2}|Top\d+)\s*\(([\d\s\-]*)\)\s*(\d+)%", text):
         data["rank"], data["record"], data["win_pct"] = match.groups()
         data["record"] = re.sub(r"[\u00a0\u2009]", " ", data["record"])
         data["win_pct"] = int(data["win_pct"])
