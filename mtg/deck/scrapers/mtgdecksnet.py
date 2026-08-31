@@ -576,6 +576,10 @@ def _parse_deck_header(soup) -> dict:
         data["rank"], data["record"], data["win_pct"] = match.groups()
         data["record"] = re.sub(r"[\u00a0\u2009]", " ", data["record"])
         data["win_pct"] = int(data["win_pct"])
+    if match := re.search(r"\bW/L\s*\(([\d\s\-]*)\)\s*(\d+)%", text):
+        data["w_l"] = True  # win/loss record only — no ranked finish
+        data["record"] = re.sub(r"[\u00a0\u2009]", " ", match.group(1))
+        data["win_pct"] = int(match.group(2))
     if players_match := re.search(r"\[(\d+) Players\]", text):
         data["event_players"] = int(players_match.group(1))
     if date_match := re.search(r"(\d{1,2}-[A-Za-z]{3}-\d{4})", text):
@@ -634,7 +638,8 @@ def _parse_standings(soup) -> dict:
         rank, record, win_pct = (
             match.groups() if match
             else (rank_text.split()[0] if rank_text else None, None, None))
-        if rank == "W":  # truncated "W/L" — win/loss record only, no ranked finish
+        w_l = rank == "W"  # truncated "W/L" — win/loss record only, no ranked finish
+        if w_l:
             rank = None
         if record:
             record = re.sub(r"[\u00a0\u2009]", " ", record)
@@ -654,6 +659,7 @@ def _parse_standings(soup) -> dict:
         rows[URL_PREFIX + a_tag["href"]] = {
             "name": a_tag.text.strip(),
             "rank": rank,
+            "w_l": w_l,
             "record": record,
             "win_pct": int(win_pct) if win_pct else None,
             "author": player,
@@ -775,7 +781,7 @@ class MtgDecksNetDeckScraper(DeckScraper):
                 self._metadata["name"] = name
             if author := header.get("author"):
                 self._metadata["author"] = author
-            for key in ("rank", "record", "win_pct"):
+            for key in ("rank", "w_l", "record", "win_pct"):
                 if header.get(key) is not None:
                     self._metadata[key] = header[key]
             event = dict(self._metadata.get("event") or {})

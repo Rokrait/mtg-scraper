@@ -60,6 +60,10 @@ def main() -> int:
                    COUNT(*)
             FROM decks GROUP BY 1 ORDER BY 2 DESC"""),
         "Decks per rank", decks)
+    unranked = conn.execute(
+        "SELECT COUNT(*) FROM decks WHERE unranked = 1").fetchone()[0]
+    if unranked:
+        print(f"\nUnranked (W/L record only, no finish): {unranked:,}  ({unranked / decks * 100:.1f}%)")
     _fmt_rows(
         _group(conn, """
             SELECT CASE WHEN level IS NULL THEN '(none)' ELSE level END, COUNT(*)

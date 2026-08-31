@@ -58,6 +58,7 @@ CREATE TABLE IF NOT EXISTS decks (
     author TEXT,
     archetype TEXT,
     rank TEXT,
+    unranked INTEGER NOT NULL DEFAULT 0,
     record TEXT,
     win_pct INTEGER,
     spiciness INTEGER,
@@ -86,9 +87,14 @@ def _migrate(conn: sqlite3.Connection) -> None:
     if "scraped_at" not in cols:
         conn.execute("ALTER TABLE tournaments ADD COLUMN scraped_at TEXT")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_tournaments_done ON tournaments(done)")
+    deck_cols = {row[1] for row in conn.execute("PRAGMA table_info(decks)")}
+    if "unranked" not in deck_cols:
+        conn.execute(
+            "ALTER TABLE decks ADD COLUMN unranked INTEGER NOT NULL DEFAULT 0")
     # mtgdecks' "W/L" label (win/loss record only, no ranked finish) was once
-    # truncated to "W" by the standings parser — normalise those to NULL.
-    conn.execute("UPDATE decks SET rank = NULL WHERE rank = 'W'")
+    # truncated to "W" by the standings parser — mark those rows unranked.
+    conn.execute(
+        "UPDATE decks SET unranked = 1 WHERE rank IS NULL AND record IS NOT NULL")
 
 
 def init_db(path: str | Path) -> sqlite3.Connection:
@@ -171,6 +177,7 @@ def upsert_deck(conn: sqlite3.Connection, tournament_id: int, deck, canonical_id
                 author=COALESCE(?, author),
                 archetype=COALESCE(?, archetype),
                 rank=COALESCE(?, rank),
+                unranked=COALESCE(?, unranked),
                 record=COALESCE(?, record),
                 win_pct=COALESCE(?, win_pct),
                 spiciness=COALESCE(?, spiciness),
@@ -186,6 +193,7 @@ def upsert_deck(conn: sqlite3.Connection, tournament_id: int, deck, canonical_id
             deck.metadata.get("author") if hasattr(deck, "metadata") else None,
             deck.metadata.get("archetype") if hasattr(deck, "metadata") else None,
             deck.metadata.get("rank") if hasattr(deck, "metadata") else None,
+            1 if (hasattr(deck, "metadata") and deck.metadata.get("w_l")) else None,
             deck.metadata.get("record") if hasattr(deck, "metadata") else None,
             deck.metadata.get("win_pct") if hasattr(deck, "metadata") else None,
             deck.metadata.get("spiciness") if hasattr(deck, "metadata") else None,
@@ -203,14 +211,15 @@ def upsert_deck(conn: sqlite3.Connection, tournament_id: int, deck, canonical_id
         conn.execute("""
             INSERT INTO decks
                 (tournament_id, source, url, canonical_id, name, author, archetype, rank,
-                 record, win_pct, spiciness, colors, color_identity, avg_cmc, price_paper,
-                 price_mtgo, decklist, entries, metadata, scraped_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 unranked, record, win_pct, spiciness, colors, color_identity, avg_cmc,
+                 price_paper, price_mtgo, decklist, entries, metadata, scraped_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             tournament_id, source, url, canonical_id, getattr(deck, "name", None),
             deck.metadata.get("author") if hasattr(deck, "metadata") else None,
             deck.metadata.get("archetype") if hasattr(deck, "metadata") else None,
             deck.metadata.get("rank") if hasattr(deck, "metadata") else None,
+            1 if (hasattr(deck, "metadata") and deck.metadata.get("w_l")) else 0,
             deck.metadata.get("record") if hasattr(deck, "metadata") else None,
             deck.metadata.get("win_pct") if hasattr(deck, "metadata") else None,
             deck.metadata.get("spiciness") if hasattr(deck, "metadata") else None,
