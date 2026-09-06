@@ -53,6 +53,10 @@ class UrlsStateManager(_Singleton):
 
     Failed URLs on the other hand are stored in their own dedicated file and both this file's
     management and the dynamic state of the URLs are a responsibility of this object.
+
+    Skipped URLs mark decks that are permanently gone (their page was removed from the
+    source site); they are seeded from the deck DB by the scraping scripts and are
+    never fetched again.
     """
     @property
     def current_channel(self) -> str:
@@ -104,6 +108,10 @@ class UrlsStateManager(_Singleton):
         return dict(self._failed)
 
     @property
+    def skipped(self) -> dict[str, set[str]]:
+        return dict(self._skipped)
+
+    @property
     def failed_count(self) -> int:
         return sum(len(v) for v in self._failed.values())
 
@@ -130,6 +138,10 @@ class UrlsStateManager(_Singleton):
         self._failed.update(
             {k: {url.removesuffix("/").lower() for url in v} for k, v in data.items()})
 
+    def update_skipped(self, data: dict[str, set[str]]) -> None:
+        self._skipped.update(
+            {k: {url.removesuffix("/").lower() for url in v} for k, v in data.items()})
+
     def load_failed(self) -> None:
         if self._initial_failed_count:
             _log.warning("Failed URLs already loaded")
@@ -154,6 +166,7 @@ class UrlsStateManager(_Singleton):
     def reset(self) -> None:  # override
         self._scraped: dict[str, set[str]] = {}  # maps 'channel_id/video_id' path to set of URLs
         self._failed: dict[str, set[str]] = {}  # maps 'channel_id' to set of URLs
+        self._skipped: dict[str, set[str]] = {}  # maps 'channel_id' to set of dead URLs
         self.current_channel, self.current_video = "", ""
         self.ignore_failed = False
         self.ignore_scraped, self.ignore_scraped_within_current_video = False, False
@@ -171,6 +184,13 @@ class UrlsStateManager(_Singleton):
 
     def add_failed(self, url: str) -> None:
         self._failed.setdefault(self.current_channel, set()).add(url.removesuffix("/").lower())
+
+    def add_skipped(self, url: str) -> None:
+        url = url.removesuffix("/").lower()
+        self._skipped.setdefault(self.current_channel, set()).add(url)
+        # a skipped deck is no longer merely failed
+        if self.current_channel in self._failed:
+            self._failed[self.current_channel].discard(url)
 
     def prune_failed(self, keeper_chids: set[str]) -> None:
         """Prune failed URLs in the global repository that are not in the specified channels.
@@ -204,6 +224,11 @@ class UrlsStateManager(_Singleton):
         if self.ignore_failed:
             return False
         return url.removesuffix("/").lower() in self._failed.get(self.current_channel, set())
+
+    def is_skipped(self, url: str) -> bool:
+        if self.ignore_failed:
+            return False
+        return url.removesuffix("/").lower() in self._skipped.get(self.current_channel, set())
 
 
 class DecklistsStateManager(_Singleton):

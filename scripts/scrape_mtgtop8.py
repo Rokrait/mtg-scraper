@@ -16,9 +16,15 @@
 
     Usage (from the repo root):
         .venv/bin/python scripts/scrape_mtgtop8.py --formats modern --max-age-days 730 --limit 0
+        # decks land in the sibling mtg-db data dir by default
+        # (data/decks/modern/decks.db); override with MTG_DATA_DIR if it differs
 
     Outputs:
-        data/decks.db                   - SQLite deck DB (tournaments + decks tables)
+        data/decks/<format>/decks.db       - one SQLite deck DB (tournaments +
+                                                  decks tables) per scraped format;
+                                                  several formats split across folders.
+                                                  With an explicit --sqlite <path>,
+                                                  all formats share that one DB file.
 """
 import os
 import sys
@@ -37,7 +43,8 @@ import time
 from datetime import date as date_cls, timedelta
 
 from mtg import VAR_DIR
-from mtg.deck.db import find_done_tournament, init_db, load_canonical_ids, \
+from mtg.deck import dbpaths
+from mtg.deck.db import find_done_tournament, load_canonical_ids, \
     load_scraped_deck_urls, mark_tournament_done, should_skip_deck, upsert_deck, \
     upsert_tournament
 from mtg.deck.deckdb_cache import canonical_decklist_id, load_shared_cache, \
@@ -359,9 +366,11 @@ def main() -> int:
         "--delay", type=float, default=1.0,
         help="seconds to wait between deck/page fetches (default: 1)")
     parser.add_argument(
-        "--sqlite", default="data/decks.db",
-        help="SQLite deck DB path (tournaments + decks tables); 'none' disables "
-             "(default: data/decks.db)")
+        "--sqlite", default=None,
+        help="SQLite deck DB path (tournaments + decks tables). Default: one DB per "
+             "format under data/decks/<format>/decks.db of the centralized mtg-db "
+             "data dir ($MTG_DATA_DIR, or the sibling mtg-db/data when unset); "
+             "'none' disables")
     args = parser.parse_args()
 
     logging.basicConfig(
@@ -370,15 +379,33 @@ def main() -> int:
     # the per-deck fetch pace is governed by the scrapers' THROTTLING — drive it from --delay
     MtgTop8EventScraper.THROTTLING = Throttling(args.delay, 0.15)
 
-    # SQLite store for tournaments + decks (also the cross-site scrape cache)
-    sqlite_conn = None
-    if str(args.sqlite).lower() != "none":
-        sqlite_conn = init_db(args.sqlite)
-        _log.info(f"SQLite deck DB: {args.sqlite}")
+    # SQLite deck store(s): by default one DB per requested format in the
+    # centralized mtg-db data dir ($MTG_DATA_DIR/decks/<format>/decks.db), so
+    # scraping several formats in one run splits them across their folders.
+    # An explicit --sqlite <path> keeps the legacy single shared DB; --sqlite none
+    # disables the DB (resume still works via the shared JSON cache).
+    requested_formats = [fmt.strip() for fmt in args.formats.split(",") if fmt.strip()]
+    valid_formats = [fmt for fmt in requested_formats if fmt in FORMAT_CODES]
+    for fmt in requested_formats:
+        if fmt not in FORMAT_CODES:
+            _log.error(f"Unsupported format: {fmt!r}. Use one of: {sorted(FORMAT_CODES)}")
+    db_conns: dict = {}
+    if args.sqlite is None or str(args.sqlite).lower() != "none":
+        try:
+            db_conns = dbpaths.open_deck_dbs(valid_formats, args.sqlite)
+        except RuntimeError as exc:
+            _log.error(exc)
+            return 1
+        if args.sqlite is None:
+            for fmt in db_conns:
+                _log.info(f"SQLite deck DB ({fmt}): {dbpaths.deck_db_path(fmt)}")
+        else:
+            _log.info(f"SQLite deck DB: {args.sqlite}")
+    sqlite_conns = list(dict.fromkeys(db_conns.values()))
 
-    # resume support: the shared cache (with the MTGDecks.net scraper) holds
+    # resume support: the shared cache (with the MTGDecks scraper) holds
     # already-scraped deck URLs (same-site skip) and decklist IDs (cross-site skip);
-    # the deck DB seeds them too, so re-runs need no JSON cache at all
+    # the deck DBs seed them too, so re-runs need no JSON cache at all
     scraped_cache, decklist_ids = load_shared_cache()
     added_urls = seed_urls_from_deck_jsons(scraped_cache)  # merge, not only on empty cache
     if added_urls:
@@ -387,15 +414,17 @@ def main() -> int:
         added = seed_ids_from_deck_jsons(decklist_ids)
         if added:
             _log.info(f"Seeded deck cache with {added} canonical deck ID(s) from existing deck JSONs")
-    if sqlite_conn is not None:
-        db_urls = load_scraped_deck_urls(sqlite_conn)
-        db_ids = load_canonical_ids(sqlite_conn)
+    if sqlite_conns:
+        db_urls, db_ids = set(), set()
+        for conn in sqlite_conns:
+            db_urls |= load_scraped_deck_urls(conn)
+            db_ids |= load_canonical_ids(conn)
         if db_urls or db_ids:
-            _log.info(f"Seeded deck cache from the deck DB: {len(db_urls)} URL(s), "
+            _log.info(f"Seeded deck cache from the deck DBs: {len(db_urls)} URL(s), "
                       f"{len(db_ids)} canonical deck ID(s)")
         scraped_cache |= db_urls
         decklist_ids |= db_ids
-    if added_urls or (sqlite_conn is not None):
+    if added_urls or sqlite_conns:
         save_shared_cache(scraped_cache, decklist_ids)
     manager = UrlsStateManager()
     manager.current_channel = SCRAPED_KEY
@@ -404,18 +433,19 @@ def main() -> int:
         _log.info(f"Resuming: {len(scraped_cache)} scraped deck URL(s), "
                   f"{len(decklist_ids)} decklist ID(s) (will be skipped)")
 
-    for fmt in args.formats.split(","):
-        fmt = fmt.strip()
-        if fmt not in FORMAT_CODES:
-            _log.error(f"Unsupported format: {fmt!r}. Use one of: {sorted(FORMAT_CODES)}")
-            continue
+    for fmt in valid_formats:
         decks = scrape_format(fmt, args.limit, args.pages, args.delay,
-                              args.max_age_days, scraped_cache, decklist_ids, sqlite_conn)
+                              args.max_age_days, scraped_cache, decklist_ids,
+                              db_conns.get(fmt))
         _log.info(f"Scraped {len(decks)} {fmt} deck(s)")
-    if sqlite_conn is not None:
-        sqlite_conn.commit()
-        sqlite_conn.close()
-    _log.info(f"Done — SQLite deck DB: {args.sqlite}")
+    for conn in sqlite_conns:
+        conn.commit()
+        conn.close()
+    if args.sqlite is None:
+        _log.info("Done — SQLite deck DBs: "
+                  + ", ".join(f"{fmt}={dbpaths.deck_db_path(fmt)}" for fmt in db_conns))
+    else:
+        _log.info(f"Done — SQLite deck DB: {args.sqlite}")
     return 0
 
 

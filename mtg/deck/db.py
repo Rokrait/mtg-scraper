@@ -5,9 +5,18 @@
     and the MTGTop8 scraping scripts.
 
     Tables:
-        tournaments — one row per tournament/event (site-independent per source)
-        decks       — one row per deck, referenced to its tournament; decks are
-                      deduplicated across sites via their canonical decklist ID
+        tournaments       — one row per tournament/event (site-independent per source),
+                            with a lifecycle ``status``: 'open' (no deck scraped yet),
+                            'in_progress' (some decks scraped), or 'done' (all decks
+                            within the current cap scraped)
+        tournament_decks  — one row per deck link of a tournament with a per-link
+                            ``status``: 'pending', 'scraped', 'failed' or 'skipped';
+                            powers resumable per-tournament scraping. A deck that
+                            fails ``FAILURES_TO_SKIP`` times across runs (e.g. its
+                            page was removed from the site) is marked 'skipped'
+                            and never fetched again.
+        decks             — one row per deck, referenced to its tournament; decks are
+                            deduplicated across sites via their canonical decklist ID
 
     The DB doubles as the cross-site scrape cache: before fetching, the scripts
     check the decks table by URL (same-site) and canonical ID (cross-site), and
@@ -18,7 +27,9 @@
     and the other site's differing values are preserved under
     ``metadata["sources"][<site>]``.
 
-    Default DB file: ``data/decks.db`` (repo root).
+    Default: one DB file per format under ``data/decks/<format>/decks.db`` of the
+    centralized mtg-db data root ($MTG_DATA_DIR, or the sibling mtg-db/data) —
+    see ``mtg.deck.dbpaths``.
 """
 import contextlib
 import json
@@ -44,8 +55,20 @@ CREATE TABLE IF NOT EXISTS tournaments (
     level INTEGER,
     metadata TEXT,
     done INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'open',
+    total_decks INTEGER,
     scraped_at TEXT,
     UNIQUE(source, site_tournament_id)
+);
+
+CREATE TABLE IF NOT EXISTS tournament_decks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    tournament_id INTEGER NOT NULL REFERENCES tournaments(id),
+    url TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    scraped_at TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    UNIQUE(tournament_id, url)
 );
 
 CREATE TABLE IF NOT EXISTS decks (
@@ -75,7 +98,22 @@ CREATE TABLE IF NOT EXISTS decks (
 
 CREATE INDEX IF NOT EXISTS idx_decks_tournament ON decks(tournament_id);
 CREATE INDEX IF NOT EXISTS idx_tournaments_format ON tournaments(format);
+CREATE INDEX IF NOT EXISTS idx_tournament_decks_tournament ON tournament_decks(tournament_id);
 """
+
+# tournament lifecycle: nothing scraped -> some decks scraped -> every deck scraped
+TOURNAMENT_STATUS_OPEN = "open"
+TOURNAMENT_STATUS_IN_PROGRESS = "in_progress"
+TOURNAMENT_STATUS_DONE = "done"
+
+# per-deck-link status inside a tournament
+DECK_STATUS_PENDING = "pending"
+DECK_STATUS_SCRAPED = "scraped"
+DECK_STATUS_FAILED = "failed"
+DECK_STATUS_SKIPPED = "skipped"  # permanently gone (e.g. removed from the site)
+
+# how many failed scrape attempts across runs it takes to declare a deck dead
+FAILURES_TO_SKIP = 2
 
 
 def _migrate(conn: sqlite3.Connection) -> None:
@@ -86,7 +124,17 @@ def _migrate(conn: sqlite3.Connection) -> None:
             "ALTER TABLE tournaments ADD COLUMN done INTEGER NOT NULL DEFAULT 0")
     if "scraped_at" not in cols:
         conn.execute("ALTER TABLE tournaments ADD COLUMN scraped_at TEXT")
+    if "status" not in cols:
+        conn.execute(
+            "ALTER TABLE tournaments ADD COLUMN status TEXT NOT NULL DEFAULT 'open'")
+    # backfill: rows marked done under the old boolean flag become 'done'
+    conn.execute(
+        "UPDATE tournaments SET status=? WHERE done=1 AND status!=?",
+        (TOURNAMENT_STATUS_DONE, TOURNAMENT_STATUS_DONE))
+    if "total_decks" not in cols:
+        conn.execute("ALTER TABLE tournaments ADD COLUMN total_decks INTEGER")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_tournaments_done ON tournaments(done)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_tournaments_status ON tournaments(status)")
     deck_cols = {row[1] for row in conn.execute("PRAGMA table_info(decks)")}
     if "unranked" not in deck_cols:
         conn.execute(
@@ -95,6 +143,14 @@ def _migrate(conn: sqlite3.Connection) -> None:
     # truncated to "W" by the standings parser — mark those rows unranked.
     conn.execute(
         "UPDATE decks SET unranked = 1 WHERE rank IS NULL AND record IS NOT NULL")
+    tdeck_cols = {row[1] for row in conn.execute("PRAGMA table_info(tournament_decks)")}
+    if "attempts" not in tdeck_cols:
+        conn.execute(
+            "ALTER TABLE tournament_decks ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
+    # deck links that failed before attempt tracking existed count as one failed attempt
+    conn.execute(
+        "UPDATE tournament_decks SET attempts=1 WHERE status=? AND attempts=0",
+        (DECK_STATUS_FAILED,))
 
 
 def init_db(path: str | Path) -> sqlite3.Connection:
@@ -279,6 +335,16 @@ def load_canonical_ids(conn: sqlite3.Connection) -> set[str]:
         return set()
 
 
+def load_skipped_deck_urls(conn: sqlite3.Connection) -> set[str]:
+    """Return normalized URLs of deck links declared permanently gone ('skipped')."""
+    try:
+        return {u.removesuffix("/").lower() for (u,) in conn.execute(
+            "SELECT DISTINCT url FROM tournament_decks WHERE status=?",
+            (DECK_STATUS_SKIPPED,))}
+    except sqlite3.OperationalError:
+        return set()
+
+
 def should_skip_deck(conn: sqlite3.Connection, canonical_id: str, source: str) -> bool:
     """True if the DB already holds this decklist and re-scraping adds nothing.
 
@@ -338,21 +404,157 @@ def get_tournament_id(conn: sqlite3.Connection, source: str, url: str) -> int | 
     return row[0] if row else None
 
 
+def set_tournament_status(conn: sqlite3.Connection, tournament_id: int,
+                          status: str, commit: bool = False) -> None:
+    """Set a tournament's lifecycle status ('open'/'in_progress'/'done').
+
+    ``done`` is kept in sync with the status so the older boolean-based
+    lookups keep working.
+    """
+    done = 1 if status == TOURNAMENT_STATUS_DONE else 0
+    conn.execute(
+        "UPDATE tournaments SET status=?, done=?, scraped_at=? WHERE id=?",
+        (status, done,
+         datetime.now(timezone.utc).isoformat() if done else None, tournament_id))
+    if commit:
+        conn.commit()
+
+
 def mark_tournament_done(conn: sqlite3.Connection, tournament_id: int,
                          commit: bool = False) -> None:
     """Mark a tournament row as fully scraped."""
-    conn.execute("UPDATE tournaments SET done=1, scraped_at=? WHERE id=?",
-                 (datetime.now(timezone.utc).isoformat(), tournament_id))
-    if commit:
-        conn.commit()
+    set_tournament_status(conn, tournament_id, TOURNAMENT_STATUS_DONE, commit)
 
 
 def unmark_tournament_done(conn: sqlite3.Connection, tournament_id: int,
                            commit: bool = False) -> None:
-    """Clear a tournament row's done flag so it is re-scraped (missing decks)."""
-    conn.execute("UPDATE tournaments SET done=0 WHERE id=?", (tournament_id,))
+    """Re-open a done tournament so it is scraped again (missing decks)."""
+    set_tournament_status(conn, tournament_id, TOURNAMENT_STATUS_IN_PROGRESS, commit)
+
+
+def set_tournament_total_decks(conn: sqlite3.Connection, tournament_id: int,
+                               total_decks: int, commit: bool = False) -> None:
+    """Store how many deck links the tournament page listed (pre-cap)."""
+    conn.execute("UPDATE tournaments SET total_decks=? WHERE id=?",
+                 (total_decks, tournament_id))
     if commit:
         conn.commit()
+
+
+def set_tournament_deck_status(conn: sqlite3.Connection, tournament_id: int,
+                               url: str, status: str, attempts: int | None = None,
+                               commit: bool = False) -> None:
+    """Record the scrape status ('pending'/'scraped'/'failed'/'skipped') of one deck link.
+
+    ``attempts`` defaults per status: scraping resets the failure counter to 0,
+    skipping sets it to ``FAILURES_TO_SKIP``, anything else keeps the stored value.
+    """
+    url = url.removesuffix("/").lower()
+    now = datetime.now(timezone.utc).isoformat()
+    if attempts is None:
+        if status == DECK_STATUS_SCRAPED:
+            attempts = 0
+        elif status == DECK_STATUS_SKIPPED:
+            attempts = FAILURES_TO_SKIP
+        else:
+            row = conn.execute(
+                "SELECT attempts FROM tournament_decks WHERE tournament_id=? AND url=?",
+                (tournament_id, url)).fetchone()
+            attempts = row[0] if row else 0
+    conn.execute("""
+        INSERT INTO tournament_decks (tournament_id, url, status, attempts, scraped_at)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(tournament_id, url) DO UPDATE SET
+            status=excluded.status, attempts=excluded.attempts,
+            scraped_at=excluded.scraped_at
+    """, (tournament_id, url, status, attempts,
+          now if status != DECK_STATUS_PENDING else None))
+    if commit:
+        conn.commit()
+
+
+def record_deck_failure(conn: sqlite3.Connection, tournament_id: int, url: str,
+                        skip_after: int = FAILURES_TO_SKIP,
+                        commit: bool = False) -> str:
+    """Record one more failed scrape attempt for a deck link and return its new status.
+
+    The failure counter is global per deck URL (a removed deck page fails in every
+    tournament that links it). Once it reaches ``skip_after``, the deck is declared
+    permanently gone: every tournament_decks row for the URL becomes 'skipped' and
+    the scraper never fetches it again.
+    """
+    url = url.removesuffix("/").lower()
+    now = datetime.now(timezone.utc).isoformat()
+    attempts = (conn.execute(
+        "SELECT MAX(attempts) FROM tournament_decks WHERE url=?", (url,)).fetchone()[0]
+        or 0) + 1
+    status = DECK_STATUS_SKIPPED if attempts >= skip_after else DECK_STATUS_FAILED
+    conn.execute("""
+        UPDATE tournament_decks SET status=?, attempts=?, scraped_at=?
+        WHERE url=?
+    """, (status, attempts, now, url))
+    # the current tournament's row must exist (sync_tournament_decks ensures it)
+    conn.execute(
+        "INSERT OR IGNORE INTO tournament_decks (tournament_id, url, status, attempts, "
+        "scraped_at) VALUES (?, ?, ?, ?, ?)",
+        (tournament_id, url, status, attempts, now))
+    if commit:
+        conn.commit()
+    return status
+
+
+def sync_tournament_decks(conn: sqlite3.Connection, tournament_id: int,
+                          urls: list[str]) -> None:
+    """Ensure deck-link rows exist for every URL (new ones start 'pending')."""
+    for url in urls:
+        conn.execute(
+            "INSERT OR IGNORE INTO tournament_decks (tournament_id, url, status) "
+            "VALUES (?, ?, ?)",
+            (tournament_id, url.removesuffix("/").lower(), DECK_STATUS_PENDING))
+
+
+def get_tournament_deck_statuses(conn: sqlite3.Connection,
+                                 tournament_id: int) -> dict[str, str]:
+    """Return {normalized_url: status} of all known deck links of a tournament."""
+    try:
+        return {u: s for u, s in conn.execute(
+            "SELECT url, status FROM tournament_decks WHERE tournament_id=?",
+            (tournament_id,))}
+    except sqlite3.OperationalError:
+        return {}
+
+
+def load_tournament_statuses(conn: sqlite3.Connection, fmt: str | None = None,
+                             source: str | None = None) -> dict[str, str]:
+    """Return {normalized_url: status} for stored tournaments (optionally filtered)."""
+    sql = "SELECT url, status FROM tournaments WHERE url IS NOT NULL"
+    params: list = []
+    if fmt:
+        sql += " AND format=?"
+        params.append(fmt)
+    if source:
+        sql += " AND source=?"
+        params.append(source)
+    try:
+        return {u.removesuffix("/").lower(): s for u, s in conn.execute(sql, params)}
+    except sqlite3.OperationalError:
+        return {}
+
+
+def load_done_tournament_urls(conn: sqlite3.Connection, fmt: str | None = None,
+                              source: str | None = None) -> set[str]:
+    """Return normalized URLs of tournaments stored as done."""
+    return {url for url, status in load_tournament_statuses(conn, fmt, source).items()
+            if status == TOURNAMENT_STATUS_DONE}
+
+
+def tournament_status_counts(conn: sqlite3.Connection) -> dict[str, int]:
+    """Return per-status tournament counts (e.g. {'open': 12, 'done': 2341})."""
+    try:
+        return dict(conn.execute(
+            "SELECT status, COUNT(*) FROM tournaments GROUP BY status").fetchall())
+    except sqlite3.OperationalError:
+        return {}
 
 
 def count_stats(conn: sqlite3.Connection) -> tuple[int, int]:

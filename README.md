@@ -132,12 +132,25 @@ Cloudflare even logged out, but a logged-in session keeps Cloudflare friendlier.
 
 ### Scraping (what comes after login)
 
+The deck databases are centralized in the sibling `mtg-db` repo — one SQLite
+deck DB per format under its `data/decks/<format>/decks.db`. The scraper finds
+that data dir automatically (the sibling `mtg-db/data`); set `MTG_DATA_DIR` to
+override the location:
+
+```bash
+export MTG_DATA_DIR=/path/to/mtg-db/data   # optional; sibling mtg-db/data is used otherwise
+```
+
 ```bash
 .venv/bin/python scripts/scrape_mtgdecks.py --formats modern,commander --limit 10
 ```
 
 One visible Chrome window opens and is reused for the whole run (Cloudflare
-challenge-loops headless browsers, so visible is the default).
+challenge-loops headless browsers, so visible is the default). With
+`--formats modern,commander` the decks are split into the Modern and Commander
+DB files above; running a single format only writes that format's DB. Pass an
+explicit `--sqlite <path>` to use one shared DB for every format instead (or
+`--sqlite none` to skip the DB and only export JSONs).
 
 Options:
 
@@ -173,9 +186,12 @@ Example — all decks of the last 2 years of Modern tournaments (tiered cap each
 
 Outputs:
 
-* `var/output/decks/<format>/<tournament>/` — one `.json` file per deck
-  (metadata + decklist), grouped by format and tournament, e.g.
-  `var/output/decks/modern/Mont_Weekly_Modern_Mont_CardShop_268050/`
+* `$MTG_DATA_DIR/decks/<format>/decks.db` — one SQLite deck DB (tournaments +
+  decks tables) per scraped format. `--formats modern,commander` writes
+  `data/decks/modern/decks.db` and `data/decks/commander/decks.db`; with an
+  explicit `--sqlite <path>` everything shares that one file instead.
+* `var/output/decks/` — one `.json` file per deck (metadata + decklist), e.g.
+  `var/output/decks/modern_Mont_Weekly_Modern_Mont_CardShop_*.json`
 * `var/output/deckdb_mtgdecks.jsonl` — one JSON line per deck (deck DB dump)
 
 ### Troubleshooting

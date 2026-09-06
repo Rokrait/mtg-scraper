@@ -501,6 +501,8 @@ class DeckUrlsContainerScraper(ContainerScraper):
                 _log.info(f"Skipping already scraped deck URL: {sanitized_deck_url!r}...")
             elif self._urls_manager.is_failed(sanitized_deck_url):
                 _log.info(f"Skipping already failed deck URL: {sanitized_deck_url!r}...")
+            elif self._urls_manager.is_skipped(sanitized_deck_url):
+                _log.info(f"Skipping permanently gone deck URL: {sanitized_deck_url!r}...")
             else:
                 try:
                     throttle(*self.THROTTLING)

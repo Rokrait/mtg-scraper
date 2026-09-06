@@ -66,6 +66,7 @@ def chrome_options(headless: bool | None = None) -> Options:
     options = Options()
     options.add_argument(f"--user-data-dir={CHROME_PROFILE_DIR}")
     options.add_argument("--disable-blink-features=AutomationControlled")
+    options.add_argument("--disable-gpu")
     options.add_argument("--window-size=1440,900")
     options.add_argument("--no-first-run")
     options.add_experimental_option("excludeSwitches", ["enable-automation"])

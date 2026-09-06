@@ -5,15 +5,28 @@
     source, per format, per rank, and tournaments per level.
 
     Usage (from the repo root):
-        .venv/bin/python scripts/deck_stats.py [--db data/decks.db]
+        .venv/bin/python scripts/deck_stats.py [--db $MTG_DATA_DIR/decks/modern/decks.db]
 """
 import argparse
+import os
 import sqlite3
 from pathlib import Path
 
 _ROOT = Path(__file__).resolve().parents[1]
 
-DEFAULT_DB = _ROOT / "data" / "decks.db"
+ENV_DATA_DIR = "MTG_DATA_DIR"
+
+
+def _default_db_path() -> Path:
+    """Modern deck DB in the centralized data root, or the legacy local file."""
+    data_root = os.environ.get(ENV_DATA_DIR)
+    if not data_root:
+        sibling = _ROOT.parent / "mtg-db" / "data"
+        if sibling.is_dir():
+            return sibling / "decks" / "modern" / "decks.db"
+    if data_root:
+        return Path(data_root).expanduser() / "decks" / "modern" / "decks.db"
+    return _ROOT / "data" / "decks.db"
 
 
 def _group(conn: sqlite3.Connection, sql: str) -> list[tuple]:
@@ -34,7 +47,10 @@ def _fmt_rows(rows: list[tuple], label: str, total: int | None = None) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--db", default=str(DEFAULT_DB))
+    parser.add_argument(
+        "--db", default=str(_default_db_path()),
+        help="SQLite deck DB path (default: modern deck DB under $MTG_DATA_DIR, or "
+             "data/decks.db when the env var is unset)")
     args = parser.parse_args()
 
     conn = sqlite3.connect(args.db)

@@ -31,7 +31,10 @@
         PYTHONPATH=. .venv/bin/python scripts/scrape_mtgdecks.py --reset-profile
         PYTHONPATH=. .venv/bin/python scripts/scrape_mtgdecks.py --login
 
-        # then scrape (one visible Chrome window opens and is reused for the run)
+        # then scrape (one visible Chrome window opens and is reused for the run);
+        # decks land per format in the centralized mtg-db data dir — the sibling
+        # mtg-db/data is auto-detected; override with MTG_DATA_DIR if it differs
+        # ($MTG_DATA_DIR/decks/modern/decks.db, .../commander/decks.db)
         PYTHONPATH=. .venv/bin/python scripts/scrape_mtgdecks.py \
             --formats modern,commander --limit 10
 
@@ -39,7 +42,23 @@
         PYTHONPATH=. .venv/bin/python scripts/scrape_mtgdecks.py --headless
 
     Outputs:
-        data/decks.db                   - SQLite deck DB (tournaments + decks tables)
+        data/decks/<format>/decks.db   - one SQLite deck DB (tournaments +
+                                                  decks tables) per scraped format;
+                                                  scraping several formats in one run
+                                                  splits them across their folders.
+                                                  With an explicit --sqlite <path>,
+                                                  all formats share that one DB file.
+
+    Resume/status tracking (data/decks/<format>/decks.db):
+        tournaments.status      = 'open' | 'in_progress' | 'done' (all decks within
+                                  the current cap scraped)
+        tournament_decks.status = 'pending' | 'scraped' | 'failed' | 'skipped' per
+                                  deck link, so interrupted tournaments resume
+                                  exactly where they stopped and never re-fetch
+                                  finished decks. A deck that fails
+                                  FAILURES_TO_SKIP times across runs (e.g. its
+                                  page was removed from the site) is marked
+                                  'skipped' and is never fetched again.
 """
 import os
 import sys
@@ -63,9 +82,15 @@ import dateutil.parser
 
 import mtg.deck.scrapers.mtgdecksnet as mtgdecksnet
 from mtg import VAR_DIR
-from mtg.deck.db import find_done_tournament, init_db, load_canonical_ids, \
-    load_scraped_deck_urls, mark_tournament_done, should_skip_deck, \
-    unmark_tournament_done, upsert_deck, upsert_tournament
+from mtg.deck import dbpaths
+from mtg.deck.db import DECK_STATUS_SCRAPED, DECK_STATUS_SKIPPED, \
+    FAILURES_TO_SKIP, TOURNAMENT_STATUS_DONE, TOURNAMENT_STATUS_IN_PROGRESS, \
+    TOURNAMENT_STATUS_OPEN, find_done_tournament, load_canonical_ids, \
+    load_done_tournament_urls, load_scraped_deck_urls, load_skipped_deck_urls, \
+    load_tournament_statuses, record_deck_failure, set_tournament_deck_status, \
+    set_tournament_status, set_tournament_total_decks, should_skip_deck, \
+    sync_tournament_decks, tournament_status_counts, unmark_tournament_done, \
+    upsert_deck, upsert_tournament
 from mtg.deck.deckdb_cache import canonical_decklist_id, load_shared_cache, \
     save_shared_cache, seed_ids_from_deck_jsons, seed_urls_from_deck_jsons
 from mtg.deck.scrapers.mtgdecksnet import MtgDecksNetTournamentScraper, URL_PREFIX, \
@@ -169,18 +194,23 @@ def group_failed_by_format(failed_urls: set[str]) -> dict[str, list[str]]:
     return groups
 
 
-def write_failed_report(failed_urls: set[str], path: Path) -> None:
-    """Write the failed deck URLs of this run to a JSON report and log a summary.
+def write_failed_report(failed_urls: set[str], path: Path,
+                        skipped_urls: set[str] | None = None) -> None:
+    """Write this run's failed and permanently skipped deck URLs to a JSON report.
 
-    Failed decks are retried automatically on the next run (they are never added to
-    the scraped cache), so this report only makes the failures visible.
+    Failed decks are retried on the next run (they are never added to the scraped
+    cache); a deck that has failed FAILURES_TO_SKIP times across runs is declared
+    permanently gone ('skipped') instead and is then never fetched again.
     """
-    if not failed_urls:
+    skipped_urls = set(skipped_urls or ())
+    failed_urls = set(failed_urls) - skipped_urls
+    if not failed_urls and not skipped_urls:
         _log.info(f"No failed deck URLs this run — nothing written to {path}")
         return
     groups = group_failed_by_format(failed_urls)
     report = {"count": len(failed_urls), "failed_deck_urls": sorted(failed_urls),
-              "by_format": groups}
+              "by_format": groups,
+              "skipped_deck_urls": sorted(skipped_urls)}
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
     _log.warning(f"{len(failed_urls)} deck(s) failed to scrape — report written to {path}")
@@ -188,6 +218,8 @@ def write_failed_report(failed_urls: set[str], path: Path) -> None:
         _log.warning(f"  {fmt_name}: {len(urls)} failed deck(s)")
     for url in sorted(failed_urls):
         _log.warning(f"FAILED DECK: {url}")
+    for url in sorted(skipped_urls):
+        _log.warning(f"SKIPPED DECK (permanently gone): {url}")
 
 
 def discover_tournaments(fmt: str, pages: int = 0, delay: float = 5.0,
@@ -273,20 +305,23 @@ def _cap_for(total_decks: int) -> int:
     return scrape_cap_for_size(total_decks)
 
 
-def _decks_complete(tournament: dict, scraped_norm: set[str]) -> bool:
+def _decks_complete(tournament: dict, scraped_norm: set[str],
+                    skipped_norm: set[str] | None = None) -> bool:
     """True if the tournament already has every deck its current cap requires.
 
     ``deck_count`` (recorded since the tiered caps landed) anchors the cap to
     the tournament's real size. Entries cached by older runs have no
     ``deck_count`` and count as incomplete, so they are re-fetched once.
+    Permanently skipped (removed) deck pages count as complete.
     """
+    skipped_norm = skipped_norm or set()
     urls = tournament.get("deck_urls") or []
     total = tournament.get("deck_count")
     if not urls or total is None:
         return False
     cap = _cap_for(total)
-    return len(urls) >= cap and all(
-        u.removesuffix("/").lower() in scraped_norm for u in urls[:cap])
+    done = scraped_norm | skipped_norm
+    return len(urls) >= cap and all(u.removesuffix("/").lower() in done for u in urls[:cap])
 
 
 def scrape_format(fmt: str, limit: int, pages: int, delay: float = 5.0,
@@ -296,14 +331,25 @@ def scrape_format(fmt: str, limit: int, pages: int, delay: float = 5.0,
                   sqlite_conn=None) -> list:
     tournaments = discover_tournaments(fmt, pages, delay, max_age_days)
     scraped_norm = {u.removesuffix("/").lower() for u in (scraped_cache or set())}
+    skipped_norm = {u.removesuffix("/").lower()
+                    for u in UrlsStateManager().skipped.get(SCRAPED_KEY, set())}
+    # tournaments the DB already knows as done are skipped even if the JSON
+    # discovery cache lost its done flag
+    done_urls = load_done_tournament_urls(sqlite_conn, fmt, "mtgdecks.net") \
+        if sqlite_conn is not None else set()
+    db_statuses = load_tournament_statuses(sqlite_conn, fmt, "mtgdecks.net") \
+        if sqlite_conn is not None else {}
     pending, changed = [], False
     for t in tournaments:
-        if _decks_complete(t, scraped_norm):
+        if _decks_complete(t, scraped_norm, skipped_norm):
             if not t.get("done"):
                 t["done"] = True  # every deck within the cap was scraped — skip
                 changed = True
         elif t.get("done") and t.get("deck_urls"):
             t["done"] = False  # cap grew or decks went missing — re-open for another pass
+            changed = True
+        elif not t.get("done") and t["url"].removesuffix("/").lower() in done_urls:
+            t["done"] = True  # DB says done — trust it over the JSON cache
             changed = True
         if not t.get("done"):
             pending.append(t)
@@ -312,6 +358,16 @@ def scrape_format(fmt: str, limit: int, pages: int, delay: float = 5.0,
     if len(tournaments) != len(pending):
         _log.info(f"{len(tournaments) - len(pending)} tournament(s) already done (skipped); "
                   f"{len(pending)} remaining")
+        if pending and db_statuses:
+            open_n = sum(1 for t in pending
+                         if db_statuses.get(t["url"].removesuffix("/").lower())
+                         in (None, TOURNAMENT_STATUS_OPEN))
+            progress_n = sum(1 for t in pending
+                             if db_statuses.get(t["url"].removesuffix("/").lower())
+                             == TOURNAMENT_STATUS_IN_PROGRESS)
+            _log.info(f"  pending breakdown: {open_n} open, "
+                      f"{progress_n} in progress, "
+                      f"{len(pending) - open_n - progress_n} unknown")
     decks, seen_ids, tournaments_done = [], set(), 0
     for i, tournament in enumerate(pending, start=1):
         if UrlsStateManager().interrupted:
@@ -385,17 +441,51 @@ def scrape_format(fmt: str, limit: int, pages: int, delay: float = 5.0,
             len(getattr(scraper, "_deck_urls", []))
         tournament["deck_urls"] = [
             u.removesuffix("/") for u in getattr(scraper, "_deck_urls", [])]
-        # mark done only when nothing new was scraped AND no deck failed (failures
-        # are retried on the next run)
-        failed = any(
-            UrlsStateManager().is_failed(u)
-            for u in getattr(scraper, "_deck_urls", []))
+        # persist per-deck-link statuses and derive the tournament status
         interrupted = UrlsStateManager().interrupted
-        tournament["done"] = added == 0 and not failed and not interrupted
+        deck_urls_norm = [u.removesuffix("/").lower()
+                          for u in getattr(scraper, "_deck_urls", [])]
+        scraped_now = {u.removesuffix("/").lower() for u in (scraped_cache or set())}
+        failed_now = {u.removesuffix("/").lower()
+                      for u in UrlsStateManager().failed.get(SCRAPED_KEY, set())}
+        skipped_now = {u.removesuffix("/").lower()
+                       for u in UrlsStateManager().skipped.get(SCRAPED_KEY, set())}
+        if sqlite_conn is not None and tid is not None:
+            sync_tournament_decks(sqlite_conn, tid, deck_urls_norm)
+            for url_norm in deck_urls_norm:
+                if url_norm in skipped_now:
+                    set_tournament_deck_status(
+                        sqlite_conn, tid, url_norm, DECK_STATUS_SKIPPED)
+                elif url_norm in failed_now:
+                    # failure counting is global per deck URL: after
+                    # FAILURES_TO_SKIP failed runs the deck is declared dead
+                    status = record_deck_failure(
+                        sqlite_conn, tid, url_norm, FAILURES_TO_SKIP)
+                    if status == DECK_STATUS_SKIPPED:
+                        UrlsStateManager().add_skipped(url_norm)
+                        skipped_now.add(url_norm)
+                        _log.warning(
+                            f"Deck permanently skipped after {FAILURES_TO_SKIP} failed "
+                            f"runs: {url_norm!r}")
+                elif url_norm in scraped_now:
+                    set_tournament_deck_status(
+                        sqlite_conn, tid, url_norm, DECK_STATUS_SCRAPED)
+            set_tournament_total_decks(sqlite_conn, tid, tournament["deck_count"])
+        has_failed = any(u in failed_now and u not in skipped_now for u in deck_urls_norm)
+        all_scraped = bool(deck_urls_norm) and all(
+            u in scraped_now or u in skipped_now for u in deck_urls_norm)
+        any_scraped = any(u in scraped_now for u in deck_urls_norm)
+        completed = not interrupted and not has_failed and all_scraped
+        tournament["done"] = completed
+        if sqlite_conn is not None and tid is not None:
+            if completed:
+                set_tournament_status(sqlite_conn, tid, TOURNAMENT_STATUS_DONE)
+            elif any_scraped or has_failed:
+                set_tournament_status(sqlite_conn, tid, TOURNAMENT_STATUS_IN_PROGRESS)
+            else:
+                set_tournament_status(sqlite_conn, tid, TOURNAMENT_STATUS_OPEN)
         if tournament["done"]:
             _log.info(f"Tournament {i}/{len(pending)} complete (all decks cached)")
-            if sqlite_conn is not None and tid is not None:
-                mark_tournament_done(sqlite_conn, tid)
         if sqlite_conn is not None:
             sqlite_conn.commit()
         save_cached_tournaments(fmt, tournaments)
@@ -499,9 +589,11 @@ def main() -> int:
              "(min 16, up to 1024 for 2048+ deck events); negative = no cap; "
              "positive N = fixed cap (default: 0)")
     parser.add_argument(
-        "--sqlite", default="data/decks.db",
-        help="SQLite deck DB path (tournaments + decks tables); 'none' disables "
-             "(default: data/decks.db)")
+        "--sqlite", default=None,
+        help="SQLite deck DB path (tournaments + decks tables). Default: one DB per "
+             "format under data/decks/<format>/decks.db of the centralized mtg-db "
+             "data dir ($MTG_DATA_DIR, or the sibling mtg-db/data when unset); "
+             "'none' disables")
     parser.add_argument(
         "--login", action="store_true",
         help="open Chrome once to log in manually (solves Cloudflare) and save the profile")
@@ -578,15 +670,33 @@ def main() -> int:
                    f"({mtgdecksnet.CHROME_PROFILE_DIR}) — close Chrome first")
         return 1
 
-    # SQLite store for tournaments + decks
-    sqlite_conn = None
-    if str(args.sqlite).lower() != "none":
-        sqlite_conn = init_db(args.sqlite)
-        _log.info(f"SQLite deck DB: {args.sqlite}")
+    # SQLite deck store(s): by default one DB per requested format in the
+    # centralized mtg-db data dir ($MTG_DATA_DIR/decks/<format>/decks.db), so
+    # scraping several formats in one run splits them across their folders.
+    # An explicit --sqlite <path> keeps the legacy single shared DB; --sqlite none
+    # disables the DB (resume still works via the shared JSON cache).
+    requested_formats = [fmt.strip() for fmt in args.formats.split(",") if fmt.strip()]
+    valid_formats = [fmt for fmt in requested_formats if fmt in FORMATS]
+    for fmt in requested_formats:
+        if fmt not in FORMATS:
+            _log.error(f"Unsupported format: {fmt!r}. Use one of: {sorted(FORMATS)}")
+    db_conns: dict = {}
+    if args.sqlite is None or str(args.sqlite).lower() != "none":
+        try:
+            db_conns = dbpaths.open_deck_dbs(valid_formats, args.sqlite)
+        except RuntimeError as exc:
+            _log.error(exc)
+            return 1
+        if args.sqlite is None:
+            for fmt in db_conns:
+                _log.info(f"SQLite deck DB ({fmt}): {dbpaths.deck_db_path(fmt)}")
+        else:
+            _log.info(f"SQLite deck DB: {args.sqlite}")
+    sqlite_conns = list(dict.fromkeys(db_conns.values()))
 
     # resume support: the shared cache (with the MTGTop8 scraper) holds already-scraped
-    # deck URLs (same-site skip) and decklist IDs (cross-site skip); the deck DB
-    # seeds them too, so re-runs need no JSON cache at all
+    # deck URLs (same-site skip) and decklist IDs (cross-site skip); the deck DBs
+    # seed them too, so re-runs need no JSON cache at all
     scraped_cache, decklist_ids = load_shared_cache()
     added_urls = seed_urls_from_deck_jsons(scraped_cache)  # merge, not only on empty cache
     if added_urls:
@@ -595,33 +705,48 @@ def main() -> int:
         added = seed_ids_from_deck_jsons(decklist_ids)
         if added:
             _log.info(f"Seeded deck cache with {added} canonical deck ID(s) from existing deck JSONs")
-    if sqlite_conn is not None:
-        db_urls = load_scraped_deck_urls(sqlite_conn)
-        db_ids = load_canonical_ids(sqlite_conn)
+    if sqlite_conns:
+        db_urls, db_ids = set(), set()
+        for conn in sqlite_conns:
+            db_urls |= load_scraped_deck_urls(conn)
+            db_ids |= load_canonical_ids(conn)
         if db_urls or db_ids:
-            _log.info(f"Seeded deck cache from the deck DB: {len(db_urls)} URL(s), "
+            _log.info(f"Seeded deck cache from the deck DBs: {len(db_urls)} URL(s), "
                       f"{len(db_ids)} canonical deck ID(s)")
         scraped_cache |= db_urls
         decklist_ids |= db_ids
-    if added_urls or (sqlite_conn is not None):
+    if added_urls or sqlite_conns:
         save_shared_cache(scraped_cache, decklist_ids)
     manager = UrlsStateManager()
     manager.current_channel = SCRAPED_KEY
     manager.update_scraped({SCRAPED_KEY: scraped_cache})
+    if sqlite_conns:
+        skipped_urls = set()
+        for conn in sqlite_conns:
+            skipped_urls |= load_skipped_deck_urls(conn)
+        if skipped_urls:
+            _log.info(f"Loaded {len(skipped_urls)} permanently skipped deck URL(s) "
+                      f"from the deck DBs")
+        manager.update_skipped({SCRAPED_KEY: skipped_urls})
     if scraped_cache or decklist_ids:
         _log.info(f"Resuming: {len(scraped_cache)} scraped deck URL(s), "
                   f"{len(decklist_ids)} decklist ID(s) (will be skipped)")
+    if sqlite_conns:
+        counts = {}
+        for conn in sqlite_conns:
+            for status, n in tournament_status_counts(conn).items():
+                counts[status] = counts.get(status, 0) + n
+        if counts:
+            summary = ", ".join(f"{status}: {count}"
+                                for status, count in sorted(counts.items()))
+            _log.info(f"Tournament status in DBs: {summary}")
 
     interrupted = False
     try:
-        for fmt in args.formats.split(","):
-            fmt = fmt.strip()
-            if fmt not in FORMATS:
-                _log.error(f"Unsupported format: {fmt!r}. Use one of: {sorted(FORMATS)}")
-                continue
+        for fmt in valid_formats:
             decks = scrape_format(fmt, args.limit, args.pages, args.delay,
                                   args.tournaments, args.max_age_days, scraped_cache,
-                                  decklist_ids, sqlite_conn)
+                                  decklist_ids, db_conns.get(fmt))
             _log.info(f"Scraped {len(decks)} {fmt} deck(s)")
             if manager.interrupted:
                 interrupted = True
@@ -635,11 +760,16 @@ def main() -> int:
             mtgdecksnet.close_browser()
         finally:
             signal.signal(signal.SIGINT, previous)
-    if sqlite_conn is not None:
-        sqlite_conn.commit()
-        sqlite_conn.close()
-    write_failed_report(manager.failed.get(SCRAPED_KEY, set()), Path(args.failed_file))
-    _log.info(f"Done — SQLite deck DB: {args.sqlite}")
+    for conn in sqlite_conns:
+        conn.commit()
+        conn.close()
+    write_failed_report(manager.failed.get(SCRAPED_KEY, set()), Path(args.failed_file),
+                        manager.skipped.get(SCRAPED_KEY, set()))
+    if args.sqlite is None:
+        _log.info("Done — SQLite deck DBs: "
+                  + ", ".join(f"{fmt}={dbpaths.deck_db_path(fmt)}" for fmt in db_conns))
+    else:
+        _log.info(f"Done — SQLite deck DB: {args.sqlite}")
     return 130 if interrupted else 0
 
 

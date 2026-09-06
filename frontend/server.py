@@ -4,20 +4,38 @@
     Serve the deck DB frontend locally. No external dependencies.
 
     Usage (from the repo root):
-        PYTHONPATH=. .venv/bin/python frontend/server.py [--db data/decks.db] [--port 8000]
+        export MTG_DATA_DIR=/path/to/mtg-db/data
+        PYTHONPATH=. .venv/bin/python frontend/server.py [--port 8000]
 
-    Default source is the SQLite deck DB (data/decks.db). If it doesn't exist, all
-    deckdb*.jsonl files in var/output/ are served merged as a fallback.
+    Default source is the per-format deck DB in the centralized mtg-db data dir
+    ($MTG_DATA_DIR/decks/modern/decks.db; falls back to data/decks.db when the env
+    var is unset). If it doesn't exist, all deckdb*.jsonl files in var/output/ are
+    served merged as a fallback.
 """
 import argparse
 import json
 import mimetypes
+import os
 import re
 import sqlite3
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 FRONTEND_DIR = Path(__file__).resolve().parent
+_REPO_ROOT = FRONTEND_DIR.parent
+ENV_DATA_DIR = "MTG_DATA_DIR"
+
+
+def _default_db_path() -> Path:
+    """Modern deck DB in the centralized data root, or the legacy local file."""
+    data_root = os.environ.get(ENV_DATA_DIR)
+    if not data_root:
+        sibling = _REPO_ROOT.parent / "mtg-db" / "data"
+        if sibling.is_dir():
+            return sibling / "decks" / "modern" / "decks.db"
+    if data_root:
+        return Path(data_root).expanduser() / "decks" / "modern" / "decks.db"
+    return Path("data") / "decks.db"
 
 _SECTION_HEADERS = {"sideboard", "commander", "companion", "deck", "main", "about"}
 
@@ -178,8 +196,9 @@ class Handler(BaseHTTPRequestHandler):
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--db", default="data/decks.db",
-                        help="SQLite deck DB path (default: data/decks.db; use --db none to "
+    parser.add_argument("--db", default=str(_default_db_path()),
+                        help="SQLite deck DB path (default: modern deck DB under "
+                             "$MTG_DATA_DIR, or data/decks.db when unset; use --db none to "
                              "fall back to var/output/deckdb*.jsonl)")
     parser.add_argument("--port", type=int, default=8000)
     args = parser.parse_args()
