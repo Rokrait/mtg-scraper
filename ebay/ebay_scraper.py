@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """eBay listing scraper.
 
-Scrapes title, all pictures, description and seller info from eBay item
+Scrapes title, all pictures, description, seller info and end timestamps
+(auction countdown end and listing end, UTC ISO 8601) from eBay item
 pages and writes a small dataset (JSON lines + CSV + downloaded images).
 
 Usage:
@@ -136,6 +137,37 @@ EXTRACT_PAGE = """
   const condEl = document.querySelector('.x-item-condition-text, [data-testid="x-item-condition"]');
   out.condition = condEl ? condEl.innerText.trim() : null;
 
+  return out;
+}
+"""
+
+EXTRACT_TIMES = """
+() => {
+  // eBay embeds absolute end timestamps (UTC ISO 8601) in inline JSON:
+  // - TimerModel  -> the countdown end of a timed/auction listing
+  // - listingLifecycle.endDate -> when the current listing ends (also
+  //   present for time-limited fixed-price offers)
+  // 'ended' detects an already-finished auction ("Beendet" countdown area)
+  // whose countdown payload is gone but whose end date still exists.
+  const out = { auctionEnd: null, listingEnd: null, ended: false };
+  const reTimer = /"endTime":\\{\\s*"_type"\\s*:\\s*"TimerModel"\\s*,\\s*"endTime"\\s*:\\s*\\{\\s*"value"\\s*:\\s*"([0-9T:.+Z-]+)"/;
+  const reLife1 = /"listingLifecycle":\\{\\s*"endDate"\\s*:\\s*"([0-9T:.+Z-]+)"/;
+  const reLife2 = /"listingLifecycle":\\{\\s*"__typename"\\s*:\\s*"ListingLifecycle"[\\s\\S]*?"endDate"\\s*:\\s*"([0-9T:.+Z-]+)"/;
+  for (const s of document.querySelectorAll('script:not([src])')) {
+    const t = s.textContent || '';
+    if (out.auctionEnd === null) {
+      const m = t.match(reTimer);
+      if (m) out.auctionEnd = m[1];
+    }
+    if (out.listingEnd === null) {
+      const m = t.match(reLife1) || t.match(reLife2);
+      if (m) out.listingEnd = m[1];
+    }
+    if (out.auctionEnd !== null && out.listingEnd !== null) break;
+  }
+  const endEl = document.querySelector('.x-end-time');
+  const label = endEl ? endEl.innerText.trim() : '';
+  out.ended = /Beendet|Ended|abgelaufen|ended/i.test(label) && out.listingEnd !== null;
   return out;
 }
 """
@@ -640,6 +672,37 @@ async def extract_description(page: Page) -> Optional[dict]:
     return None
 
 
+def _to_utc_iso(value: Optional[str]) -> Optional[str]:
+    """Normalize an eBay timestamp to UTC ISO 8601, or None."""
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(timezone.utc).isoformat()
+    except ValueError:
+        return value
+
+
+async def extract_times(page: Page) -> dict[str, Optional[str]]:
+    """Auction countdown end and listing end (UTC ISO 8601), or None each.
+
+    eBay renders only a countdown ("Endet in 5 T 4 Std") plus weekday and
+    time in the DOM, but embeds the absolute UTC end timestamps in inline
+    JSON. ``auction_end`` is only set for timed listings (auction countdown
+    present; for finished auctions the countdown area says "Beendet" and the
+    lifecycle end date is used). ``listing_end`` is the current listing's
+    expiry date and also exists on time-limited fixed-price offers.
+    """
+    try:
+        data = await page.evaluate(EXTRACT_TIMES)
+    except Exception:
+        data = {}
+    auction = data.get("auctionEnd") or (data.get("listingEnd") if data.get("ended") else None)
+    return {
+        "auction_end": _to_utc_iso(auction),
+        "listing_end": _to_utc_iso(data.get("listingEnd")),
+    }
+
+
 async def scrape_item(
     ctx: BrowserContext, url: str, out_dir: Path, max_images: Optional[int],
     label: Optional[str] = None,
@@ -661,6 +724,8 @@ async def scrape_item(
         "images": [],
         "description_html": None,
         "description_text": None,
+        "auction_end": None,
+        "listing_end": None,
         "scraped_at": datetime.now(timezone.utc).isoformat(),
     }
     try:
@@ -690,6 +755,7 @@ async def scrape_item(
             record.update(product_summary(page_data["product"]))
         record["seller"] = parse_seller(page_data)
         record["condition"] = clean_condition(page_data.get("condition"))
+        record.update(await extract_times(page))
 
         # category: watchlist label if given, else breadcrumb ld+json
         if label:
@@ -785,6 +851,8 @@ CREATE TABLE IF NOT EXISTS listings (
   image_urls TEXT,
   num_images INTEGER,
   scraped_at TEXT,
+  auction_end TEXT,
+  listing_end TEXT,
   updated_at TEXT DEFAULT (datetime('now'))
 );
 CREATE TABLE IF NOT EXISTS images (
@@ -803,6 +871,10 @@ def init_db(db_path: Path) -> None:
     db_path.parent.mkdir(parents=True, exist_ok=True)
     with sqlite3.connect(db_path) as conn:
         conn.executescript(DB_SCHEMA)
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(listings)")}
+        for column in ("auction_end", "listing_end"):
+            if column not in cols:
+                conn.execute(f"ALTER TABLE listings ADD COLUMN {column} TEXT")
 
 
 def upsert_listing(db_path: Path, record: dict) -> None:
@@ -818,8 +890,9 @@ def upsert_listing(db_path: Path, record: dict) -> None:
               item_id, url, site, title, price, currency, condition,
               condition_schema, category, category_slug,
               seller_username, seller_feedback, seller_profile_url,
-              description_text, description_html, image_urls, num_images, scraped_at
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+              description_text, description_html, image_urls, num_images,
+              scraped_at, auction_end, listing_end
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(item_id) DO UPDATE SET
               url=excluded.url, site=excluded.site, title=excluded.title,
               price=excluded.price, currency=excluded.currency,
@@ -831,7 +904,9 @@ def upsert_listing(db_path: Path, record: dict) -> None:
               description_text=excluded.description_text,
               description_html=excluded.description_html,
               image_urls=excluded.image_urls, num_images=excluded.num_images,
-              scraped_at=excluded.scraped_at, updated_at=datetime('now')
+              scraped_at=excluded.scraped_at, auction_end=excluded.auction_end,
+              listing_end=excluded.listing_end,
+              updated_at=datetime('now')
             """,
             (
                 record.get("item_id"),
@@ -852,6 +927,8 @@ def upsert_listing(db_path: Path, record: dict) -> None:
                 json.dumps(record.get("image_urls") or [], ensure_ascii=False),
                 len(record.get("image_urls") or []),
                 record.get("scraped_at"),
+                record.get("auction_end"),
+                record.get("listing_end"),
             ),
         )
         conn.execute("DELETE FROM images WHERE item_id = ?", (record.get("item_id"),))
@@ -873,7 +950,7 @@ def write_dataset(records: list[dict], out_dir: Path) -> list[Path]:
         "item_id", "url", "site", "title", "price", "currency", "condition",
         "condition_schema", "category", "seller_username", "seller_feedback",
         "seller_profile_url", "num_images", "images", "description_text",
-        "description_html", "scraped_at",
+        "description_html", "scraped_at", "auction_end", "listing_end",
     ]
     dirs: list[Path] = []
     for r in records:
@@ -977,7 +1054,9 @@ async def run(
                 if db_path is not None:
                     upsert_listing(db_path, record)
                 log(f"  -> {record['title']!r} | seller={record['seller']['username']} "
-                    f"| {len(record['image_urls'])} images | desc={'yes' if record['description_html'] else 'no'}")
+                    f"| {len(record['image_urls'])} images | desc={'yes' if record['description_html'] else 'no'}"
+                    f" | auction_end={record['auction_end'] or '-'}"
+                    f" | listing_end={record['listing_end'] or '-'}")
                 if i < len(targets):
                     await asyncio.sleep(delay)
         finally:

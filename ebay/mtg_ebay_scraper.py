@@ -93,6 +93,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-pages", type=int, default=50, help="maximum watchlist pages")
     parser.add_argument("--headful", action="store_true", help="show a real browser window")
     parser.add_argument("--force", action="store_true", help="re-scrape listings already in ebay/data")
+    parser.add_argument(
+        "--refresh",
+        action="store_true",
+        help="re-scrape every ACTIVE watchlist listing (e.g. to backfill auction_end/"
+        "listing_end after a scraper update) instead of skipping already-scraped items",
+    )
     parser.add_argument("--login", action="store_true", help="open Chrome and save the eBay login state")
     parser.add_argument(
         "--copy-profile",
@@ -251,6 +257,8 @@ def main(argv: list[str] | None = None) -> int:
             print("nothing to scrape: watchlists are empty")
             return 0
 
+        if args.refresh:
+            print(f"refresh: re-scraping all {len(targets)} active watchlist listing(s)")
         db_path = None if str(args.db).lower() == "none" else resolve_path(args.db)
         records = asyncio.run(
             generic.run(
@@ -261,7 +269,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.headful,
                 args.retries,
                 args.profile,
-                skip_existing=not args.force,
+                skip_existing=not (args.force or args.refresh),
                 db_path=db_path,
             )
         )

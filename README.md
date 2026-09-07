@@ -32,19 +32,24 @@ python ebay/mtg_ebay_scraper.py
 If you do not want to activate the environment, replace `python` above with
 `.venv/bin/python`.
 
-Each listing is kept in `ebay/data/` and its photographs are published as
-`../vision/open/<item_id>/1.jpg`, with `ebay.json` containing the listing
-metadata. The vision project can then process all fetched auctions:
+Each listing is kept in `ebay/data/` (JSONL/CSV + images per category) and
+its photographs are published as `../vision/open/<item_id>/1.jpg`, with
+`ebay.json` containing the listing metadata (including `auction_end` and
+`listing_end` timestamps in UTC ISO 8601). The vision project can then
+process all fetched auctions:
 
 ```bash
 cd ../vision
 python run_multiple_auctions.py open
 ```
 
-Use `python ebay/mtg_ebay_scraper.py --force` to refresh already scraped
-listings. Additional labelled watchlists can be supplied with
+Reruns skip listings that are already in `ebay/data/`; use
+`python ebay/mtg_ebay_scraper.py --refresh` to re-scrape every currently
+ACTIVE watchlist listing (for example to backfill new fields after a
+scraper update). Additional labelled watchlists can be supplied with
 `--watchlists FILE`; the generic entry point remains available as
-`python ebay/ebay_scraper.py` for non-MTG eBay datasets.
+`python ebay/ebay_scraper.py` for non-MTG eBay datasets. See
+[`ebay/README.md`](ebay/README.md) for details.
 
 ## MTGDecks.net scraping (Cloudflare-protected)
 
