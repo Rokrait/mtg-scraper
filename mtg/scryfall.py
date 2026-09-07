@@ -704,8 +704,11 @@ class Card:
         return self.toughness is not None and self.toughness_int is None
 
     @property
-    def type_line(self) -> str:
-        return self.json["type_line"]
+    def type_line(self) -> str | None:
+        type_line = self.json.get("type_line")
+        if type_line is None and self.is_multifaced:
+            return self.card_faces[0].type_line
+        return type_line
 
     @property
     def is_multifaced(self) -> bool:
@@ -789,7 +792,7 @@ class Card:
     def parse_types(self) -> TypeLine | None:
         if self.is_multifaced:
             return None
-        return TypeLine(self.type_line)
+        return TypeLine(self.type_line) if self.type_line else None
 
     @property
     def supertypes(self) -> list[str]:
