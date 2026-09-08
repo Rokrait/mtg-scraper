@@ -37,7 +37,6 @@ import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
-
 # Higher priority sites keep their richer deck data when a lower priority site
 # merges into the same canonical decklist (mtgdecks.net adds spiciness, prices...)
 SITE_PRIORITY = {"mtgdecks.net": 3, "mtgtop8.com": 2}
@@ -93,6 +92,7 @@ CREATE TABLE IF NOT EXISTS decks (
     decklist TEXT,
     entries TEXT,
     metadata TEXT,
+    card_check TEXT,
     scraped_at TEXT
 );
 
@@ -139,6 +139,8 @@ def _migrate(conn: sqlite3.Connection) -> None:
     if "unranked" not in deck_cols:
         conn.execute(
             "ALTER TABLE decks ADD COLUMN unranked INTEGER NOT NULL DEFAULT 0")
+    if "card_check" not in deck_cols:
+        conn.execute("ALTER TABLE decks ADD COLUMN card_check TEXT")
     # mtgdecks' "W/L" label (win/loss record only, no ranked finish) was once
     # truncated to "W" by the standings parser — mark those rows unranked.
     conn.execute(
@@ -161,6 +163,162 @@ def init_db(path: str | Path) -> sqlite3.Connection:
     _migrate(conn)
     conn.commit()
     return conn
+
+
+def backfill_card_checks(conn: sqlite3.Connection, fmt: str | None = None,
+                         force: bool = False) -> int:
+    """Fill (or, with ``force``, recompute) the ``card_check`` column for deck rows.
+
+    Newer scrapes already store it; this computes it from the stored ``entries`` for
+    older rows so the suspicious flag is directly queryable via
+    ``json_extract(card_check, '$.suspicious')``. ``fmt`` selects the card rules
+    (e.g. 'modern' | 'commander'). Pass ``force=True`` to recompute every row (used
+    when the validator gains new checks, e.g. deck-size sanity).
+    """
+    from mtg.deck.cardrules import validate_card_entries
+
+    where = "WHERE card_check IS NULL" if not force else ""
+    rows = conn.execute(f"SELECT id, entries FROM decks {where}").fetchall()
+    filled = 0
+    for row_id, entries_json in rows:
+        try:
+            entries = json.loads(entries_json or "[]")
+        except Exception:
+            entries = []
+        check = validate_card_entries(entries, fmt or "")
+        conn.execute("UPDATE decks SET card_check=? WHERE id=?",
+                     (json.dumps(check, ensure_ascii=False), row_id))
+        filled += 1
+    conn.commit()
+    return filled
+
+
+_PLAYSET_SECTIONS = {"main", "sideboard", "commander", "companion"}
+_DECK_SEGMENTS = {"modern", "commander", "pioneer", "legacy", "vintage", "pauper",
+                  "standard", "duel"}
+
+
+def _fmt_from_url(url: str) -> str | None:
+    """Best-effort format key from a deck URL path (e.g. ``/Modern/...`` -> ``modern``)."""
+    from urllib.parse import urlparse
+    from mtg.deck import dbpaths
+
+    path = urlparse(url or "").path.strip("/")
+    seg = path.split("/")[0].lower() if path else ""
+    if seg not in _DECK_SEGMENTS:
+        return None
+    return dbpaths.format_folder(seg)
+
+
+def _playsets(entries: list) -> list[dict]:
+    """Aggregate stored deck entries into playsets: ``{qty, name, set, collector_number}``."""
+    grouped: dict[tuple, dict] = {}
+    for e in entries:
+        name = e.get("name")
+        set_code = e.get("set")
+        collector = e.get("collector_number")
+        key = (name, set_code, collector)
+        qty = int(e.get("quantity") or 1)
+        if key in grouped:
+            grouped[key]["qty"] = max(grouped[key]["qty"], qty)
+        else:
+            grouped[key] = {"qty": qty, "name": name, "set": set_code,
+                            "collector_number": collector}
+    return list(grouped.values())
+
+
+def deck_by_url(url: str, fmt: str | None = None) -> dict | None:
+    """Look up a deck in the deck SQLite database(s) by its source URL.
+
+    Returns exactly what was *scraped and stored* for that deck (no live fetch):
+    ``name``, ``format``, ``url``, ``maindeck`` / ``sideboard`` (and ``commander`` /
+    ``companion``) as playsets, plus the stored ``card_check`` (suspicious flag),
+    ``issues``, ``basic_lands`` and ``scraped_at``. ``None`` if the URL isn't found.
+    """
+    from mtg.deck import dbpaths
+
+    fmt = fmt or _fmt_from_url(url)
+    if fmt is None:
+        raise ValueError(f"Could not infer a format from URL: {url!r}")
+    path = dbpaths.deck_db_path(fmt)
+    if path is None or not path.exists():
+        raise FileNotFoundError(f"No deck DB found for format {fmt!r}: {path}")
+
+    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    try:
+        row = conn.execute(
+            "SELECT url, entries, metadata, card_check, scraped_at "
+            "FROM decks WHERE url=? OR canonical_id=?", (url, url)).fetchone()
+        if row is None:
+            return None
+        deck_url, entries_json, meta_json, card_check_json, scraped_at = row
+    finally:
+        conn.close()
+
+    try:
+        entries = json.loads(entries_json or "[]")
+    except Exception:
+        entries = []
+    meta = json.loads(meta_json or "{}") if meta_json else {}
+    try:
+        card_check = json.loads(card_check_json) if card_check_json else {}
+    except Exception:
+        card_check = {}
+
+    sections: dict[str, list] = {}
+    for e in entries:
+        sections.setdefault(e.get("section", "main"), []).append(e)
+
+    return {
+        "name": meta.get("name"),
+        "format": fmt,
+        "url": deck_url,
+        "maindeck": _playsets(sections.get("main", [])),
+        "sideboard": _playsets(sections.get("sideboard", [])),
+        "commander": _playsets(sections.get("commander", [])),
+        "companion": _playsets(sections.get("companion", [])),
+        "card_check": card_check,
+        "suspicious": card_check.get("suspicious", False),
+        "issues": card_check.get("issues", []),
+        "basic_lands": card_check.get("basic_lands"),
+        "scraped_at": scraped_at,
+    }
+
+
+def deck_cards_from_url(url: str) -> dict:
+    """Scrape a MTGDecks deck URL and return its cards split into maindeck/sideboard.
+
+    Returns a dict with ``name``, ``format``, ``url`` and two card lists — each a
+    list of playsets ``{"qty", "name", "set", "collector_number", "type_line"}`` —
+    so a deck can be inspected (and compared against the source page) without
+    writing anything to the DB. The computed ``card_check`` (suspicious flag) is
+    included too.
+
+    Raises ``ValueError`` if the deck can't be scraped.
+    """
+    from mtg.deck import aggregate
+    from mtg.deck.cardrules import validate_card_rules
+    from mtg.deck.scrapers.mtgdecksnet import MtgDecksNetDeckScraper
+
+    deck = MtgDecksNetDeckScraper(url).scrape()
+    if deck is None:
+        raise ValueError(f"Could not scrape a deck from URL: {url}")
+
+    def playsets(cards):
+        return [
+            {"qty": len(p), "name": p[0].name, "set": p[0].set.upper(),
+             "collector_number": p[0].collector_number, "type_line": p[0].type_line}
+            for p in aggregate(*cards).values()
+        ]
+
+    return {
+        "name": deck.name,
+        "format": deck.format,
+        "url": deck.url,
+        "maindeck": playsets(deck.maindeck),
+        "sideboard": playsets(deck.sideboard),
+        "card_check": validate_card_rules(deck),
+    }
 
 
 def site_tournament_id(source: str, url: str) -> str:
@@ -212,6 +370,9 @@ def upsert_deck(conn: sqlite3.Connection, tournament_id: int, deck, canonical_id
     entries_json = json.dumps(entries or [], ensure_ascii=False, default=str)
     now = datetime.now(timezone.utc).isoformat()
     meta_json = json.dumps(metadata or {}, ensure_ascii=False, default=str)
+    # the card-count check is a first-class column so it can be queried directly
+    card_rules = (metadata or {}).get("card_rules")
+    card_check_json = json.dumps(card_rules, ensure_ascii=False) if card_rules else None
 
     existing = conn.execute(
         "SELECT id, source, metadata, entries, decklist FROM decks "
@@ -242,7 +403,7 @@ def upsert_deck(conn: sqlite3.Connection, tournament_id: int, deck, canonical_id
                 avg_cmc=COALESCE(?, avg_cmc),
                 price_paper=COALESCE(?, price_paper),
                 price_mtgo=COALESCE(?, price_mtgo),
-                decklist=?, entries=?, metadata=?, scraped_at=?
+                decklist=?, entries=?, metadata=?, card_check=?, scraped_at=?
             WHERE id=?
         """, (
             getattr(deck, "name", None),
@@ -261,15 +422,16 @@ def upsert_deck(conn: sqlite3.Connection, tournament_id: int, deck, canonical_id
             deck.metadata.get("price_paper") if hasattr(deck, "metadata") else None,
             deck.metadata.get("price_mtgo") if hasattr(deck, "metadata") else None,
             final_decklist, final_entries,
-            json.dumps(merged_meta, ensure_ascii=False, default=str), now, deck_id,
+            json.dumps(merged_meta, ensure_ascii=False, default=str),
+            card_check_json, now, deck_id,
         ))
     else:
         conn.execute("""
             INSERT INTO decks
                 (tournament_id, source, url, canonical_id, name, author, archetype, rank,
                  unranked, record, win_pct, spiciness, colors, color_identity, avg_cmc,
-                 price_paper, price_mtgo, decklist, entries, metadata, scraped_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 price_paper, price_mtgo, decklist, entries, metadata, card_check, scraped_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             tournament_id, source, url, canonical_id, getattr(deck, "name", None),
             deck.metadata.get("author") if hasattr(deck, "metadata") else None,
@@ -286,7 +448,7 @@ def upsert_deck(conn: sqlite3.Connection, tournament_id: int, deck, canonical_id
             round(getattr(deck, "avg_cmc", None), 2) if getattr(deck, "avg_cmc", None) else None,
             deck.metadata.get("price_paper") if hasattr(deck, "metadata") else None,
             deck.metadata.get("price_mtgo") if hasattr(deck, "metadata") else None,
-            decklist, entries_json, meta_json, now,
+            decklist, entries_json, meta_json, card_check_json, now,
         ))
     if commit:
         conn.commit()

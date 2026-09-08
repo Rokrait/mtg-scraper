@@ -104,6 +104,12 @@ from mtg.deck.scrapers.magicville import DeckScraper
 from mtg.deck.scrapers.manabox import DeckScraper
 from mtg.deck.scrapers.manastack import DeckScraper
 from mtg.deck.scrapers.manatraders import DeckScraper
+from mtg.deck.scrapers.circuitoligamagic import DeckScraper
+from mtg.deck.scrapers.getpaird import DeckScraper
+from mtg.deck.scrapers.sidequest import DeckScraper
+from mtg.deck.scrapers.spicerack import DeckScraper
+from mtg.deck.scrapers.unityleague import DeckScraper
+from mtg.deck.scrapers.wizards_eventlink import DeckScraper
 from mtg.deck.scrapers.melee import DeckScraper
 from mtg.deck.scrapers.moxfield import DeckScraper
 from mtg.deck.scrapers.mtgarenapro import DeckScraper

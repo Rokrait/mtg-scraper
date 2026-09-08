@@ -71,6 +71,33 @@ def deck_db_path(fmt: str) -> Path | None:
     return folder / DECK_DB_NAME
 
 
+def tournament_db_path(source: str, fmt: str) -> Path | None:
+    """Path of a source+format's tournament-catalog DB file ($MTG_DATA_DIR/tournaments/<source>/<fmt>/decks.db).
+
+    The tournament catalog keeps the discovered/built tournament inventory separate
+    from the live deck DB (which the mtg-builder reads). It holds the same schema, so
+    tournaments can later be linked to decks scraped from each tournament's source.
+
+    Catalog folder names are normalized (commander -> cedh, duel -> edh) so the two
+    Commander channels live side by side:
+        tournaments/<source>/modern/tournaments.db
+        tournaments/<source>/cedh/tournaments.db
+        tournaments/<source>/edh/tournaments.db
+    """
+    root = data_root()
+    if root is None:
+        return None
+    folder = _catalog_folder(fmt)
+    return root / "tournaments" / source / folder / "tournaments.db"
+
+
+_ALIASES = {"commander": "cedh", "cEDH": "cedh", "duel": "edh"}
+
+
+def _catalog_folder(fmt: str) -> str:
+    return _ALIASES.get(fmt, fmt.lower())
+
+
 def open_deck_dbs(formats: list[str], explicit: str | None = None) -> dict[str, object]:
     """Open (creating if needed) the SQLite deck DBs for a scrape run.
 

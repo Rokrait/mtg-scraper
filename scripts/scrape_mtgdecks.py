@@ -83,18 +83,19 @@ import dateutil.parser
 import mtg.deck.scrapers.mtgdecksnet as mtgdecksnet
 from mtg import VAR_DIR
 from mtg.deck import dbpaths
+from mtg.deck.cardrules import validate_card_entries, validate_card_rules
 from mtg.deck.db import DECK_STATUS_SCRAPED, DECK_STATUS_SKIPPED, \
     FAILURES_TO_SKIP, TOURNAMENT_STATUS_DONE, TOURNAMENT_STATUS_IN_PROGRESS, \
-    TOURNAMENT_STATUS_OPEN, find_done_tournament, load_canonical_ids, \
-    load_done_tournament_urls, load_scraped_deck_urls, load_skipped_deck_urls, \
-    load_tournament_statuses, record_deck_failure, set_tournament_deck_status, \
-    set_tournament_status, set_tournament_total_decks, should_skip_deck, \
-    sync_tournament_decks, tournament_status_counts, unmark_tournament_done, \
-    upsert_deck, upsert_tournament
+    TOURNAMENT_STATUS_OPEN, backfill_card_checks, deck_by_url, deck_cards_from_url, \
+    find_done_tournament, load_canonical_ids, load_done_tournament_urls, \
+    load_scraped_deck_urls, load_skipped_deck_urls, load_tournament_statuses, \
+    record_deck_failure, set_tournament_deck_status, set_tournament_status, \
+    set_tournament_total_decks, should_skip_deck, sync_tournament_decks, \
+    tournament_status_counts, unmark_tournament_done, upsert_deck, upsert_tournament
 from mtg.deck.deckdb_cache import canonical_decklist_id, load_shared_cache, \
     save_shared_cache, seed_ids_from_deck_jsons, seed_urls_from_deck_jsons
-from mtg.deck.scrapers.mtgdecksnet import MtgDecksNetTournamentScraper, URL_PREFIX, \
-    fetch_playwright_soup, scrape_cap_for_size
+from mtg.deck.scrapers.mtgdecksnet import MtgDecksNetDeckScraper, MtgDecksNetTournamentScraper, \
+    URL_PREFIX, fetch_playwright_soup, scrape_cap_for_size
 from mtg.gstate import UrlsStateManager
 from mtg.scryfall import aggregate
 from mtg.utils.scrape import Throttling
@@ -537,6 +538,10 @@ def deck_to_db_data(deck) -> dict:
         counts[entry["section"]] = counts.get(entry["section"], 0) + entry["quantity"]
     total_paper = sum(e["price_paper"] * e["quantity"] for e in entries if e["price_paper"])
     total_mtgo = sum(e["price_mtgo"] * e["quantity"] for e in entries if e["price_mtgo"])
+    # flag decks whose card amounts look off (e.g. far too many basics) and persist
+    # the check on the deck's metadata so it survives into the deck DB
+    card_rules = validate_card_rules(deck)
+    deck.metadata["card_rules"] = card_rules
     return {
         "name": deck.name,
         "format": deck.format,
@@ -561,7 +566,212 @@ def deck_to_db_data(deck) -> dict:
         "avg_price_usd": round(total_paper / sum(counts.values()), 2) if counts else None,
         "counts": counts,
         "entries": entries,
+        "card_rules": card_rules,
     }
+
+
+_SEGMENT_TO_FMT = {path.lower(): fmt for fmt, path in FORMATS.items()}
+
+
+def fmt_from_deck_url(url: str) -> str | None:
+    """Best-effort format key from a deck URL path (e.g. ``/Modern/...`` -> ``modern``)."""
+    path = urlparse(url).path.strip("/")
+    segment = path.split("/")[0].lower() if path else ""
+    return _SEGMENT_TO_FMT.get(segment) or (
+        segment if segment in FORMATS else None)
+
+
+def _entries_sig(entries: list[dict]) -> dict[tuple[str, str], int]:
+    """Collapse deck entries into a {(name, section): quantity} signature for diffing."""
+    sig: dict[tuple[str, str], int] = {}
+    for e in entries or []:
+        name = (e.get("name") or "").strip().lower()
+        section = (e.get("section") or "main").lower()
+        sig[(name, section)] = sig.get((name, section), 0) + int(e.get("quantity") or 0)
+    return sig
+
+
+def _decks_equal(a: list[dict], b: list[dict]) -> bool:
+    return _entries_sig(a) == _entries_sig(b)
+
+
+def _upsert_single_deck(conn, deck) -> None:
+    """Write a single scraped ``deck`` into the given deck DB (create a tournament if needed)."""
+    canonical_id = canonical_decklist_id(deck)
+    db_data = deck_to_db_data(deck)
+    existing = conn.execute(
+        "SELECT 1 FROM decks WHERE canonical_id=? OR url=?",
+        (canonical_id, getattr(deck, "url", None))).fetchone()
+    tid = None
+    if not existing:
+        event = deck.metadata.get("event") or {}
+        # a deck's DB row requires a tournament; synthesize one from its event metadata
+        tname = event.get("name") or "Standalone scrape"
+        tid = upsert_tournament(
+            conn, getattr(deck, "source", None) or "mtgdecks.net",
+            event.get("url") or getattr(deck, "url", ""), tname,
+            fmt=deck.format, date=event.get("date"), players=event.get("players"),
+            level=event.get("level"), metadata=event)
+    upsert_deck(conn, tid, deck, canonical_id, deck.decklist,
+                db_data["entries"], deck.metadata)
+    conn.commit()
+
+
+def repair_decks_from_file(urls_file: Path, db_conns: dict) -> tuple[int, int]:
+    """Re-scrape the deck URLs listed in ``urls_file`` (one per line) and repair each row.
+
+    For every URL the deck is scraped again from its source and, if the stored card
+    list differs, the row is overwritten with the fresh content. Used to re-scrape a
+    curated suspicious list (e.g. generated by ``--list-suspicious``) into the DB.
+
+    Returns (checked, repaired).
+    """
+    urls = [line.strip() for line in urls_file.read_text(encoding="utf-8").splitlines()
+            if line.strip()]
+    checked, repaired = 0, 0
+    for url in urls:
+        fmt = fmt_from_deck_url(url) if url.startswith(URL_PREFIX) else None
+        conn = db_conns.get(fmt) if fmt else None
+        deck = MtgDecksNetDeckScraper(url).scrape()
+        checked += 1
+        if deck is None:
+            _log.warning(f"re-scrape failed for {url}")
+            continue
+        stored = None
+        if conn is not None:
+            row = conn.execute(
+                "SELECT entries FROM decks WHERE url=? OR canonical_id=?",
+                (url, canonical_decklist_id(deck))).fetchone()
+            stored = json.loads(row[0] or "[]") if row and row[0] else []
+        fresh = deck_to_db_data(deck)["entries"]
+        if stored is None or stored == [] or not _decks_equal(stored, fresh):
+            if conn is not None:
+                _log.info(f"repairing {url}: stored {len(stored or [])} card(s), "
+                          f"scraped {len(fresh)}")
+                _upsert_single_deck(conn, deck)
+            else:
+                _log.warning(f"no format DB for {url} — skipped")
+            repaired += 1
+    return checked, repaired
+
+
+def scrape_single_decks(urls: list[str], db_conns: dict) -> int:
+    """Scrape one or more specific MTGDecks deck URLs and write them to their format DBs.
+
+    Returns the number of decks scraped. Used as a diagnostic/repair tool (and by
+    `--force`, which re-scrapes decks already in the DBs).
+    """
+    done = 0
+    for url in urls:
+        fmt = fmt_from_deck_url(url) if url.startswith(URL_PREFIX) else None
+        conn = db_conns.get(fmt) if fmt else None
+        deck = MtgDecksNetDeckScraper(url).scrape()
+        if not deck:
+            _log.warning(f"Failed to scrape deck {url!r}")
+            continue
+        _log.info(f"Scraped deck {deck.name!r} ({deck.format}) "
+                  f"main={len(deck.maindeck)} sb={len(deck.sideboard)}")
+        print(f"\n{deck.name} ({deck.format})")
+        print(f"  url: {deck.url}")
+        print(f"  maindeck: {len(deck.maindeck)}  sideboard: {len(deck.sideboard)}")
+        if deck.commander:
+            print(f"  commander: {deck.commander.name}")
+
+        def print_cards(header: str, section) -> None:
+            print(f"  {header}")
+            for playset in aggregate(*section).values():
+                card = playset[0]
+                print(f"    x{len(playset)} {card.name}  [{card.set.upper()} {card.collector_number}]")
+
+        print_cards("Maindeck", deck.maindeck)
+        print_cards("Sideboard", deck.sideboard)
+
+        if conn:
+            _log.info(f"Writing deck to {fmt} DB: {deck.url}")
+            _upsert_single_deck(conn, deck)
+        done += 1
+    return done
+
+
+def _load_mtgdecks_rows(conn) -> list[tuple[int, str, str]]:
+    return conn.execute(
+        "SELECT id, url, entries FROM decks "
+        "WHERE source='mtgdecks.net' AND url LIKE '%mtgdecks.net%' "
+        "ORDER BY id").fetchall()
+
+
+def find_suspicious_decks(fmt: str, conn) -> list[tuple[int, str, dict]]:
+    """Return (id, url, check) for every stored deck whose card amounts look off.
+
+    The check is computed from the stored ``entries`` (name/section/quantity/
+    type_line), so it works for decks scraped before ``card_rules`` metadata
+    existed. A deck is suspicious if it exceeds the per-card copy limit (4x
+    non-basic in Modern, 1x in Commander) or has too many basic lands (>30
+    Modern, >40 Commander).
+    """
+    suspicious = []
+    for row_id, url, entries_json in _load_mtgdecks_rows(conn):
+        try:
+            entries = json.loads(entries_json or "[]")
+        except Exception:
+            continue
+        check = validate_card_entries(entries, fmt)
+        if check["suspicious"]:
+            suspicious.append((row_id, url, check))
+    return suspicious
+
+
+def write_suspicious_lists(fmt: str, conn, path: Path) -> int:
+    """Write the suspicious deck URLs for ``fmt`` to ``path`` (one per line)."""
+    suspicious = find_suspicious_decks(fmt, conn)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(url for _, url, _ in suspicious) + ("\n" if suspicious else ""),
+                    encoding="utf-8")
+    _log.info(f"[{fmt}] {len(suspicious)} suspicious deck(s) -> {path}")
+    return len(suspicious)
+
+
+def verify_and_repair_decks(fmt: str, conn, limit: int, only_suspicious: bool = False) -> tuple[int, int]:
+    """Re-scrape every mtgdecks.net deck already stored for ``fmt`` and repair mismatches.
+
+    For each stored deck whose source is mtgdecks.net, the source URL is scraped again
+    and compared against the stored card list. A deck whose freshly-scraped card list
+    differs (or whose stored list is empty) is overwritten with the fresh content. This
+    fixes decks that were scraped from a pre-hydration/partial page and got wrong cards.
+
+    With ``only_suspicious=True`` only decks that currently fail ``validate_card_entries``
+    are re-checked (i.e. those with >N basic lands or >limit copies of a card).
+
+    Returns (checked, repaired).
+    """
+    rows = _load_mtgdecks_rows(conn)
+    if only_suspicious:
+        rows = [
+            (row_id, url, entries) for row_id, url, entries in rows
+            if validate_card_entries(json.loads(entries or "[]"), fmt)["suspicious"]]
+        _log.info(f"[{fmt}] {len(rows)} suspicious deck(s) flagged for re-scrape")
+    if limit > 0:
+        rows = rows[:limit]
+    checked, repaired = 0, 0
+    for row_id, url, stored_entries in rows:
+        deck = MtgDecksNetDeckScraper(url).scrape()
+        checked += 1
+        if deck is None:
+            _log.warning(f"[{fmt}] re-scrape failed for {url}")
+            continue
+        try:
+            stored = json.loads(stored_entries or "[]")
+        except Exception:
+            stored = []
+        fresh = deck_to_db_data(deck)["entries"]
+        if not _decks_equal(stored, fresh):
+            _log.info(f"[{fmt}] repairing {url}: stored {len(stored)} card(s), "
+                      f"scraped {len(fresh)}")
+            _upsert_single_deck(conn, deck)
+            repaired += 1
+        if checked % 50 == 0:
+            _log.info(f"[{fmt}] verified {checked}/{len(rows)} deck(s), repaired {repaired}")
+    return checked, repaired
 
 
 def main() -> int:
@@ -588,6 +798,37 @@ def main() -> int:
         help="max decks scraped per tournament; 0 = auto: tiered by tournament size "
              "(min 16, up to 1024 for 2048+ deck events); negative = no cap; "
              "positive N = fixed cap (default: 0)")
+    parser.add_argument(
+        "--deck", action="append", default=None, metavar="URL",
+        help="scrape one specific MTGDecks deck page by URL and write it to its format DB "
+             "(repeatable). --formats/--limit/--max-age-days are ignored. Use to repair a "
+             "deck whose cards were scraped wrong (or to inspect what the scraper sees).")
+    parser.add_argument(
+        "--force", action="store_true",
+        help="re-verify decks already stored in the DBs: re-scrape each mtgdecks.net deck's "
+             "source URL and, if the card list differs (or is empty), overwrite it — repairs "
+             "decks that were scraped from a partial/empty page. Default checks the decks with "
+             "the lowest ids first; use --limit 0 to check every deck.")
+    parser.add_argument(
+        "--only-suspicious", action="store_true",
+        help="with --force, only re-scrape decks that currently fail the card-count check "
+             "(>30 basic lands Modern / >40 Commander, or >4 copies Modern / >1 Commander). "
+             "Defaults to re-scraping all decks.")
+    parser.add_argument(
+        "--urls-file", metavar="PATH",
+        help="with --force, re-scrape exactly the deck URLs listed in PATH (one per line, e.g. "
+             "var/output/suspicious_modern.txt) instead of scanning the DB. Useful for re-scraping "
+             "a curated suspicious list into the right format DB -- pick --formats to match.")
+    parser.add_argument(
+        "--list-suspicious", action="store_true",
+        help="do not scrape; scan the stored decks and write the suspicious deck URLs to "
+             "var/output/suspicious_<format>.txt (one per line) so they can be reviewed and "
+             "re-scraped with --force --only-suspicious. Requires the deck DBs.")
+    parser.add_argument(
+        "--inspect-url", metavar="URL",
+        help="look up a deck in the deck SQLite DB(s) by its source URL and print exactly what "
+             "was stored (no live fetch): maindeck/sideboard cards, commander, and the "
+             "card_check suspicious flag.")
     parser.add_argument(
         "--sqlite", default=None,
         help="SQLite deck DB path (tournaments + decks tables). Default: one DB per "
@@ -680,6 +921,11 @@ def main() -> int:
     for fmt in requested_formats:
         if fmt not in FORMATS:
             _log.error(f"Unsupported format: {fmt!r}. Use one of: {sorted(FORMATS)}")
+    # a --deck URL may target a format not in --formats; make sure its DB is open too
+    if args.deck:
+        url_formats = {fmt for fmt in (fmt_from_deck_url(u) for u in args.deck) if fmt}
+        for fmt in sorted(url_formats - set(valid_formats)):
+            valid_formats.append(fmt)
     db_conns: dict = {}
     if args.sqlite is None or str(args.sqlite).lower() != "none":
         try:
@@ -740,6 +986,96 @@ def main() -> int:
             summary = ", ".join(f"{status}: {count}"
                                 for status, count in sorted(counts.items()))
             _log.info(f"Tournament status in DBs: {summary}")
+
+    if args.deck:
+        _log.info(f"Scraping {len(args.deck)} specific deck URL(s)")
+        n = scrape_single_decks(args.deck, db_conns)
+        _log.info(f"Scraped {n} specific deck(s)")
+        for conn in sqlite_conns:
+            conn.commit()
+            conn.close()
+        return 0
+
+    if args.inspect_url:
+        stored = deck_by_url(args.inspect_url)
+        if stored is None:
+            _log.error(f"No deck found in the DB(s) for URL: {args.inspect_url}")
+            return 1
+        print(f"\n{stored['name']} ({stored['format']})")
+        print(f"  url: {stored['url']}")
+        print(f"  suspicious: {stored['suspicious']}  basic_lands: {stored['basic_lands']}")
+        for issue in stored["issues"]:
+            print(f"    - {issue}")
+        print(f"  scraped_at: {stored['scraped_at']}")
+
+        def print_pset(header: str, cards: list[dict]) -> None:
+            if not cards:
+                return
+            print(f"  {header} ({sum(c['qty'] for c in cards)} cards)")
+            for c in cards:
+                print(f"    x{c['qty']} {c['name']}"
+                      + (f"  [{c['set']} {c['collector_number']}]" if c["set"] else ""))
+
+        print_pset("Commander", stored["commander"])
+        print_pset("Maindeck", stored["maindeck"])
+        print_pset("Sideboard", stored["sideboard"])
+        print_pset("Companion", stored["companion"])
+        for conn in sqlite_conns:
+            conn.close()
+        return 0
+
+    if args.list_suspicious:
+        _log.info("Scanning stored decks for suspicious card counts...")
+        total = 0
+        for fmt in valid_formats:
+            conn = db_conns.get(fmt)
+            if conn is None:
+                _log.warning(f"No DB for format {fmt!r} — skipping")
+                continue
+            filled = conn.execute(
+                "SELECT COUNT(*) FROM decks WHERE card_check IS NULL").fetchone()[0]
+            if filled or True:
+                # recompute card_check so newly added checks (e.g. deck-size) apply
+                _log.info(f"[{fmt}] recomputing card_check for all decks...")
+                backfill_card_checks(conn, fmt, force=True)
+            total += write_suspicious_lists(
+                fmt, conn, VAR_DIR / "output" / f"suspicious_{fmt}.txt")
+        _log.info(f"Wrote {total} suspicious deck URL(s) to var/output/suspicious_<format>.txt")
+        for conn in sqlite_conns:
+            conn.close()
+        return 0
+
+    if args.force:
+        _log.info("Force re-verify: re-scraping stored decks and repairing mismatches...")
+        total_checked, total_repaired = 0, 0
+        if args.urls_file:
+            url_file = Path(args.urls_file)
+            if not url_file.is_file():
+                _log.error(f"URLs file not found: {url_file}")
+                return 1
+            total_checked, total_repaired = repair_decks_from_file(url_file, db_conns)
+            _log.info(f"Force re-verify done: {total_checked} checked, {total_repaired} repaired")
+            for conn in sqlite_conns:
+                conn.commit()
+                conn.close()
+            return 0
+        for fmt in valid_formats:
+            conn = db_conns.get(fmt)
+            if conn is None:
+                _log.warning(f"No DB for format {fmt!r} — skipping force re-verify")
+                continue
+            _log.info(f"[{fmt}] recomputing card_check for all decks...")
+            backfill_card_checks(conn, fmt, force=True)
+            checked, repaired = verify_and_repair_decks(
+                fmt, conn, args.limit, args.only_suspicious)
+            total_checked += checked
+            total_repaired += repaired
+            _log.info(f"[{fmt}] force: verified {checked} deck(s), repaired {repaired}")
+        _log.info(f"Force re-verify done: {total_checked} checked, {total_repaired} repaired")
+        for conn in sqlite_conns:
+            conn.commit()
+            conn.close()
+        return 0
 
     interrupted = False
     try:

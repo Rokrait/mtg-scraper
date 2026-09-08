@@ -152,12 +152,16 @@ def get_format_events(fmt_code: str, pages: int = 0, delay: float = 1.0,
         if not rows:
             _log.info("No event rows on this page — reached the end of the results.")
             break
-        # out-of-range pages repeat the last page verbatim — detect that as the end
-        row_keys = tuple(a["href"] for a in soup.find_all("a", href=EVENT_LINK_RE))
-        if row_keys == prev_row_keys:
-            _log.info("Search results repeat the previous page — reached the end.")
-            break
-        prev_row_keys = row_keys
+        # A single big event can fill several consecutive pages with an identical set
+        # of deck-row hrefs, so the repeat check fires prematurely and cuts discovery
+        # short. Only use it when there's NO age cutoff (guard against a runaway loop);
+        # with --max-age-days the cutoff is the real stop condition.
+        if not cutoff:
+            row_keys = tuple(a["href"] for a in soup.find_all("a", href=EVENT_LINK_RE))
+            if row_keys == prev_row_keys:
+                _log.info("Search results repeat the previous page — reached the end.")
+                break
+            prev_row_keys = row_keys
         added, too_old = 0, False
         for tr in rows:
             event_a = tr.find("a", href=EVENT_LINK_RE)

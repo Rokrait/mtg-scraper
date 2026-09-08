@@ -1,0 +1,37 @@
+#!/usr/bin/env python3
+"""Live-scrape a MTGDecks deck URL and print what the scraper would produce.
+
+This fetches the source page (uses the real Chrome profile) and prints the cards
+it would store — but does NOT write anything to the DB. Use it to preview/test a
+deck before re-scraping it into the database.
+
+Usage:
+    python deck-preview <deck-source-url>
+"""
+import sys
+
+from mtg.deck.db import deck_cards_from_url
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) != 2:
+        print("usage: python deck-preview <deck-source-url>", file=sys.stderr)
+        return 2
+    try:
+        deck = deck_cards_from_url(argv[1])
+    except ValueError as exc:
+        print(f"could not scrape deck: {exc}", file=sys.stderr)
+        return 1
+    check = deck.get("card_check") or {}
+    print(f"# {deck['name']} ({deck['format']})  suspicious={bool(check.get('suspicious'))}")
+    for issue in check.get("issues", []):
+        print(f"  suspicious: {issue}")
+    for label, key in (("MAINDECK", "maindeck"), ("SIDEBOARD", "sideboard")):
+        print(label)
+        for card in deck[key]:
+            print(f"  {card['qty']}x {card['name']}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

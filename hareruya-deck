@@ -1,0 +1,44 @@
+#!/usr/bin/env python3
+"""Fetch a deck straight from the Hareruya deck API by id and print it.
+
+mtgdecks.net sources some tournaments from this API but renders wrong cards for
+some Commander decks; this fetches the authoritative list so you can compare with
+what the deck DB stored (deck-lookup).
+
+Usage:
+    python hareruya-deck <hareruya-deck-id>
+"""
+import sys
+
+from mtg.deck.hareruya import fetch_deck
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) != 2:
+        print("usage: python hareruya-deck <hareruya-deck-id>", file=sys.stderr)
+        return 2
+    try:
+        deck_id = int(argv[1])
+    except ValueError:
+        print("deck id must be a number", file=sys.stderr)
+        return 2
+    deck = fetch_deck(deck_id)
+    head = deck["name"] or ""
+    if deck["player"]:
+        head += f" by {deck['player']}"
+    print(f"# {head} ({deck['format']})")
+    if deck["archetype"]:
+        print(f"  archetype: {deck['archetype']}  event: {deck['event']}  date: {deck['date']}")
+    for label, key in (("COMMANDER", "commander"), ("MAINDECK", "maindeck"),
+                       ("SIDEBOARD", "sideboard")):
+        cards = deck[key]
+        if not cards:
+            continue
+        print(label)
+        for c in cards:
+            print(f"  {c['qty']}x {c['name']}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

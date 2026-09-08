@@ -176,6 +176,207 @@ Options:
   the next tournament (default 5; raise it if Cloudflare blocks come back)
 * `--headless` — run scraping without a browser window (Cloudflare may
   challenge-loop headless Chrome; use only if visible fails)
+* `--deck <url>` — scrape one specific MTGDecks deck page by URL and write it
+  to its format DB (repeatable). Skips tournament discovery entirely; useful for
+  inspecting what the scraper sees (it prints the deck) and for repairing a deck
+  whose cards were scraped wrong.
+* `--force` — re-verify decks *already stored* in the DBs: re-scrape each
+  mtgdecks.net deck's source URL and, if the card list differs (or is empty),
+  overwrite it. This repairs decks that were scraped from a partial/empty page
+  (e.g. a deck that only stored "60 Mountain"). The decks with the lowest ids are
+  checked first; pass `--limit 0` to check every deck.
+* `--only-suspicious` — with `--force`, only re-scrape decks that currently fail
+  the card-count check (see `card_rules` below), i.e. those with too many basic
+  lands or too many copies of a non-basic card.
+* `--list-suspicious` — don't scrape; scan the stored decks and write the
+  suspicious deck URLs to `var/output/suspicious_<format>.txt` (one per line) so
+  they can be reviewed and re-scraped with `--force --only-suspicious`.
+* `--urls-file <path>` — with `--force`, re-scrape exactly the deck URLs listed
+  in the file (one per line, e.g. a suspicious list) instead of scanning the DB.
+* `--inspect-url <url>` — look up a deck in the deck DBs by its URL and print what
+  was stored (no live fetch) — the terminal equivalent of `deck-lookup`.
+
+### Quick commands
+
+Run from the `mtg-scraper` directory. Activate the venv once (`source .venv/bin/activate`)
+and then just use `python`, **or** prefix every command with `.venv/bin/python`.
+
+| What you want | Command |
+|---|---|
+| Scrape a format's decks (full) | `.venv/bin/python scripts/scrape_mtgdecks.py --formats modern --max-age-days 730 --limit 0` |
+| Find + write the suspicious-deck list files | `.venv/bin/python scripts/scrape_mtgdecks.py --list-suspicious --formats modern,commander` |
+| See what was **stored** for a URL | `python deck-lookup <deck-url>` |
+| **Preview** a live scrape (prints only, no DB write) | `python deck-preview <deck-url>` |
+| Fetch a deck from the Hareruya **source API** by id | `python hareruya-deck <hareruya-deck-id>` |
+| Re-scrape the suspicious decks | `.venv/bin/python scripts/scrape_mtgdecks.py --force --only-suspicious --formats modern,commander --limit 0` |
+| Re-scrape a curated URL list file | `.venv/bin/python scripts/scrape_mtgdecks.py --force --urls-file var/output/suspicious_modern.txt --formats modern` |
+| Repair one specific deck | `.venv/bin/python scripts/scrape_mtgdecks.py --deck <deck-url>` |
+
+`deck-lookup`, `deck-preview` and `hareruya-deck` are tiny helpers at the repo root. Mind
+the hyphens — `deck-lookup`, `deck-preview`, `hareruya-deck` (**not** `deck lookup`, etc.).
+
+## MTGTop8 tournament scraper (`scripts/scrape_mtgtop8_tournaments.py`)
+
+Scrapes MTGTop8 for **paper tournaments only** — the event inventory, not the individual
+decks. For every paper Modern / cEDH / Duel-Commander event it records the event
+(name, date, players, level, source URL, format) into a **tournament catalog DB**, so we
+later know which tournaments exist and where each one's real decklists live (the original
+source, e.g. `melee.gg`, `topdeck.gg`, `sidequest.pl`, the Hareruya API). Deck lists are
+**not** fetched here — that's done per tournament from the recorded source in a later pass.
+
+Online/virtual events (MTGO, Arena, "online" hosts) are skipped; only tabletop events are kept.
+
+```
+$MTG_DATA_DIR/tournaments/mtgtop8/
+    modern/tournaments.db   # Modern paper tournaments
+    cedh/tournaments.db     # competitive EDH (cEDH / commander)
+    edh/tournaments.db      # Duel Commander
+```
+
+Run from the `mtg-scraper` directory (`source .venv/bin/activate` first, or use `.venv/bin/python`):
+
+```bash
+# initial fill / weekly incremental — newest-first, stops at the first already-known tournament:
+PYTHONPATH=. .venv/bin/python scripts/scrape_mtgtop8_tournaments.py --formats modern --max-age-days 730 --limit 0
+
+# backfill / resume a deep sweep starting at a specific search page (won't stop on known tournaments):
+PYTHONPATH=. .venv/bin/python scripts/scrape_mtgtop8_tournaments.py --formats modern --max-age-days 730 --limit 0 --start-page 373
+```
+
+### Flags
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--formats` | `modern,commander` | Comma-separated formats. Recognised: `modern` (MO), `commander`/`cEDH` (cEDH), `duel` (Duel Commander / EDH). Run one format per invocation. |
+| `--limit` | `10` | Max tournaments per format; `0` = all. |
+| `--max-age-days` | none | Only tournaments newer than this many days (e.g. `730` = last 2 years). This is the sweep cutoff. |
+| `--pages` | `0` | Max search pages per format; `0` = keep going until events run out or the age cutoff is reached. |
+| `--start-page` | `1` | Search page to begin at. `1` = incremental (stops at the first already-known tournament); `>1` = backfill from that page, skipping known tournaments but continuing to the cutoff. |
+| `--page-delay` | `1.0` | Base seconds between search pages. |
+| `--fetch-delay` | `1.0` | Base seconds between event-page fetches. |
+| `--sqlite` | catalog DB | Override to a single shared DB (or `none` to skip). |
+
+### Adaptive rate-limit backoff
+
+The delays are just a **base**. If a request gets rate-limited (connection reset / timeout),
+the whole run slows down automatically: **1s → 2s → 4s → 6s → 8s → 10s**. If requests still
+fail at 10s, the run stops gracefully ("rate-limited out — retry another day") and everything
+saved so far stays in the DB. After 20 consecutive successes the delay eases back to the base.
+
+### Resume
+
+Discovery is DB-backed: tournaments already in the catalog table are skipped, so an
+interrupted run (Ctrl+C, crash, rate-limit out) simply resumes on the next run. To continue a
+deep sweep that got interrupted mid-way, pass `--start-page` close to where it stopped (it
+re-walks from that page without stopping on known tournaments).
+
+#### Outputs / companion tables
+
+Per tournament the catalog DB stores `name`, `format`, `date`, `players`, `level`,
+`status` (`open` → `in_progress` → `done`), `total_decks` (the deck count MTGTop8 lists) and
+`metadata.source_url`. The `tournament_decks` table tracks per-deck progress
+(`pending`/`scraped`/`failed`/`skipped`) so the deck-scraping pass (next step, from each
+tournament's `source_url`) can resume per tournament and stop the current deck on interrupt.
+
+## Why so many Commander decks look suspicious
+
+mtgdecks.net sources some tournaments from the Hareruya deck API
+(`api.deck.hareruyamtg.com`), and for a number of those (e.g. the GachiComma cEDH
+events) it renders the **wrong card list** for a deck slot — a slot that is really a
+Commander deck is shown as a 60-card Modern/singleton mangled list. Those get flagged by
+`card_check` (they look non-singleton / too-basic-heavy) even though the *source* is a
+valid Commander deck.
+
+`hareruya-deck <id>` fetches the authoritative list from the Hareruya API so you can compare
+against what's stored. E.g. for the GachiComma cEDH Command Fest 2026 Yokohama Commander
+event, `python hareruya-deck 1396331` returns the real Muto Akira "Derevi, Empyrial
+Tactician" Commander deck (99 singleton + Derevi), where mtgdecks.net stored a mangled
+alternative.
+
+Example — scrape one deck (prints the list and fixes the DB row):
+
+```bash
+.venv/bin/python scripts/scrape_mtgdecks.py --deck \
+  https://mtgdecks.net/Modern/eldrazi-tron-decklist-by-manuel-maesano-2523389
+```
+
+Example — re-verify and repair the first 200 stored Modern decks:
+
+```bash
+.venv/bin/python scripts/scrape_mtgdecks.py --force --formats modern --limit 200
+```
+
+Example — list suspicious decks (write both list files), then only re-scrape those:
+
+```bash
+.venv/bin/python scripts/scrape_mtgdecks.py --list-suspicious --formats modern,commander
+.venv/bin/python scripts/scrape_mtgdecks.py --force --only-suspicious --formats modern,commander --limit 0
+```
+
+### Modern / Commander workflow (suspicious decks → inspect → re-scrape)
+
+All commands run from the `mtg-scraper` directory. `source .venv/bin/activate` once so
+`python`/`pip` use the venv (or call `.venv/bin/python` directly).
+
+**1. Find the suspicious decks and write the list files**
+
+```bash
+.venv/bin/python scripts/scrape_mtgdecks.py --list-suspicious --formats modern,commander
+# -> var/output/suspicious_modern.txt      (deck URLs with >30 basics / >4 copies)
+# -> var/output/suspicious_commander.txt   (deck URLs with >40 basics / >1 copy)
+```
+
+(You can also query the DBs directly once `card_check` is backfilled — `--list-suspicious`
+backfills it automatically:
+
+```bash
+sqlite3 data/decks/modern/decks.db "SELECT id, url FROM decks WHERE json_extract(card_check,'\$.suspicious')=1;"
+sqlite3 data/decks/commander/decks.db "SELECT id, url FROM decks WHERE json_extract(card_check,'\$.suspicious')=1;"
+```)
+
+**2. See what was actually scraped & stored for a specific URL** (no live fetch)
+
+```bash
+source .venv/bin/activate
+python deck-lookup "https://mtgdecks.net/Modern/your-deck-url"
+# prints: name, format, suspicious, then MAINDECK and SIDEBOARD as "2x Card"
+```
+
+(`deck-lookup` is a lightweight wrapper around `mtg.deck.db.deck_by_url`. Mind the hyphen —
+it's `deck-lookup`, not `deck lookup`.)
+
+**2b. Preview what the scraper WOULD scrape from a URL** (live fetch, prints but doesn't write)
+
+```bash
+python deck-preview "https://mtgdecks.net/Commander/edric-spymaster-of-trest-decklist-by-yoshida-toshiyuki-3074490"
+# shows the freshly-scraped MAINDECK / SIDEBOARD + the suspicious flag, no DB write
+```
+
+Use `deck-lookup` to see what was stored, and `deck-preview` to see what scraping the
+source *now* would produce — the difference is usually the corrupt stored row.
+
+**3. Re-scrape just the suspicious decks to fix them**
+
+```bash
+# option A — re-derive the suspicious set from the DB and re-scrape those
+.venv/bin/python scripts/scrape_mtgdecks.py --force --only-suspicious --formats modern,commander --limit 0
+
+# option B — re-scrape exactly the URLs already written in a suspicious list file
+.venv/bin/python scripts/scrape_mtgdecks.py --force --urls-file var/output/suspicious_modern.txt \
+     --formats modern --limit 0
+```
+
+A plain full re-scrape from scratch (what you've been running) is still available and
+re-scrapes every deck:
+
+```bash
+.venv/bin/python scripts/scrape_mtgdecks.py --formats modern --max-age-days 730 --limit 0
+.venv/bin/python scripts/scrape_mtgdecks.py --formats commander --max-age-days 730 --limit 0
+```
+
+> Note: the Commander suspicious list is much larger than Modern: a large share of the
+> previously-scraped Commander rows were stored as mangled/non-singleton lists, so a full
+> Commander re-scrape (~30k decks) can take a long time at the default `--delay`.
 
 Example — all decks of the 2 newest Modern tournaments:
 
@@ -198,6 +399,13 @@ Outputs:
 * `var/output/decks/` — one `.json` file per deck (metadata + decklist), e.g.
   `var/output/decks/modern_Mont_Weekly_Modern_Mont_CardShop_*.json`
 * `var/output/deckdb_mtgdecks.jsonl` — one JSON line per deck (deck DB dump)
+
+Every deck also carries a `card_rules` metadata check (`metadata.card_rules`) that
+flags suspicious card amounts. It records `basic_lands`, the format's `max_copies`
+(1 in Commander, 4 elsewhere) and `basic_lands_threshold`, and sets `suspicious`
+(+ a human-readable `issues` list) if a deck has too many basic lands — **Modern
+> 30**, **Commander > 40** — or exceeds the per-card copy limit. This survives into
+the deck DB and is shown as a warning in the mtg-builder deck page.
 
 ### Troubleshooting
 

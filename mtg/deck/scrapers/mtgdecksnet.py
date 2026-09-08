@@ -16,6 +16,7 @@ import shutil
 import signal
 import sys
 import threading
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import override
@@ -309,6 +310,43 @@ def close_browser() -> None:
     _pw = _ctx = _page = None
 
 
+def _wait_for_deck_hydration(page, url: str, timeout: float = 15.0) -> None:
+    """Wait until a decklist page's card list is fully drawn and stable.
+
+    MTGDecks deck pages hydrate their card list via JS *after* ``DOMContentLoaded``.
+    ``domcontentloaded`` + ``wait_for_selector(.., state='attached')`` can therefore
+    snapshot a pre-hydration DOM in which the main deck is empty (``Maindeck (0)``)
+    or only a stray sideboard table is present — which is how decks got scraped as
+    "60 Mountain" or with an unrelated card list. Poll the live DOM until the deck
+    block shows real cards, and confirm the render has settled across two samples.
+    """
+    deadline = time.monotonic() + timeout
+    prev_key, stable = None, 0
+    while time.monotonic() < deadline:
+        try:
+            info = page.evaluate(
+                """() => {
+                    const ta = document.getElementById('arena_deck');
+                    const label = document.querySelector('.wholeDeck b.text-uppercase');
+                    const cards = document.querySelectorAll('.wholeDeck tr.cardItem').length;
+                    return { ta: ta ? ta.innerText || '' : '',
+                             label: label ? label.innerText : '', cards: cards };
+                }""")
+        except Exception:
+            return  # page navigated away/closed — let the caller handle it
+        cards = info.get("cards") or 0
+        key = (info["label"], cards, len(info["ta"]))
+        if cards > 0 and key == prev_key:
+            stable += 1
+            if stable >= 2:
+                return
+        else:
+            stable = 0
+        prev_key = key
+        time.sleep(0.3)
+    _log.warning(f"Deck hydration did not stabilize in time: {url!r} — continuing with current DOM")
+
+
 def fetch_playwright_soup(
         url: str, xpath: str, *halt_xpaths: str, wait_for_all: bool = False,
         timeout=SELENIUM_TIMEOUT, options=None, retry_on_challenge: bool = False,
@@ -316,7 +354,8 @@ def fetch_playwright_soup(
     """Playwright-based drop-in replacement for ``fetch_dynamic_soup``.
 
     Uses real Chrome (channel="chrome") on the persistent MTGDecks profile, which
-    passes Cloudflare where ChromeDriver's fingerprint does not.
+    passes Cloudflare where ChromeDriver's fingerprint does not. Decklist pages are
+    additionally waited on for their JS hydration (see ``_wait_for_deck_hydration``).
     """
     from playwright.sync_api import TimeoutError as PWTimeoutError
 
@@ -330,6 +369,8 @@ def fetch_playwright_soup(
             if retry_on_challenge and _page_challenged(page):
                 _wait_for_challenge(page)
             page.wait_for_selector(f"xpath={xpath}", state="attached", timeout=timeout * 1000)
+            if "-decklist-" in url:
+                _wait_for_deck_hydration(page, url)
             return BeautifulSoup(page.content(), "lxml"), None, None
         except PWTimeoutError as e:
             # transient stall (e.g. display sleep throttles Chrome's renderer) — retry once
@@ -553,6 +594,15 @@ def _parse_price_tables(soup) -> dict:
                 "price_paper": paper, "price_mtgo": mtgo, "rarity": rarity,
             })
     return sections
+
+
+def _declared_main_count(soup) -> int:
+    """Return the page-declared ``Maindeck (N)`` count (0 if not labelled)."""
+    label = soup.select_one(".wholeDeck b.text-uppercase")
+    if not label:
+        return 0
+    match = re.search(r"Maindeck\s*\((\d+)\)", label.get_text(" ", strip=True))
+    return int(match.group(1)) if match else 0
 
 
 def _parse_deck_header(soup) -> dict:
@@ -802,6 +852,13 @@ class MtgDecksNetDeckScraper(DeckScraper):
             return  # fall back to the tag-based sub-parser (textarea decklist)
         self._parse_via_tables = True
         _build_deck_from_sections(self, sections)
+        # Guard against a pre-hydration / sideboard-only render (e.g. the page
+        # declared a real Maindeck but nothing landed there). Storing such a deck
+        # corrupts the DB, so fail and let it be re-fetched instead.
+        declared = _declared_main_count(self._soup)
+        if declared and not self._maindeck and not self._commander:
+            raise ParsingError(
+                f"Deck render incomplete: declared Maindeck ({declared}) but parsed an empty deck")
 
 
 def _build_deck_from_sections(parser, sections: dict) -> None:
