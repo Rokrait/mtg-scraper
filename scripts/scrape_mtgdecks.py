@@ -52,13 +52,17 @@
     Resume/status tracking (data/decks/<format>/decks.db):
         tournaments.status      = 'open' | 'in_progress' | 'done' (all decks within
                                   the current cap scraped)
-        tournament_decks.status = 'pending' | 'scraped' | 'failed' | 'skipped' per
-                                  deck link, so interrupted tournaments resume
-                                  exactly where they stopped and never re-fetch
-                                  finished decks. A deck that fails
-                                  FAILURES_TO_SKIP times across runs (e.g. its
-                                  page was removed from the site) is marked
-                                  'skipped' and is never fetched again.
+        tournament_decks.status = 'pending' | 'scraped' | 'failed' | 'warning' |
+                                  'skipped' | 'permanent_failed' |
+                                  'permanent_warning' per deck link, so interrupted
+                                  tournaments resume exactly where they stopped and
+                                  never re-fetch finished decks. 'failed' and
+                                  'warning' are retried next run (a warning keeps a
+                                  deck that built but trips the card-count
+                                  validation); a deck that fails/warns
+                                  FAILURES_TO_SKIP / WARNINGS_TO_PERMANENT times
+                                  across runs is declared permanent and is never
+                                  fetched again.
 """
 import os
 import sys
@@ -84,14 +88,15 @@ import mtg.deck.scrapers.mtgdecksnet as mtgdecksnet
 from mtg import VAR_DIR
 from mtg.deck import dbpaths
 from mtg.deck.cardrules import validate_card_entries, validate_card_rules
-from mtg.deck.db import DECK_STATUS_SCRAPED, DECK_STATUS_SKIPPED, \
-    FAILURES_TO_SKIP, TOURNAMENT_STATUS_DONE, TOURNAMENT_STATUS_IN_PROGRESS, \
-    TOURNAMENT_STATUS_OPEN, backfill_card_checks, deck_by_url, deck_cards_from_url, \
-    find_done_tournament, load_canonical_ids, load_done_tournament_urls, \
-    load_scraped_deck_urls, load_skipped_deck_urls, load_tournament_statuses, \
-    record_deck_failure, set_tournament_deck_status, set_tournament_status, \
-    set_tournament_total_decks, should_skip_deck, sync_tournament_decks, \
-    tournament_status_counts, unmark_tournament_done, upsert_deck, upsert_tournament
+from mtg.deck.db import DECK_STATUS_PERMANENT_FAILED, DECK_STATUS_SCRAPED, \
+    DECK_STATUS_SKIPPED, FAILURES_TO_SKIP, TOURNAMENT_STATUS_DONE, \
+    TOURNAMENT_STATUS_IN_PROGRESS, TOURNAMENT_STATUS_OPEN, backfill_card_checks, \
+    deck_by_url, deck_cards_from_url, find_done_tournament, load_canonical_ids, \
+    load_done_tournament_urls, load_scraped_deck_urls, load_skipped_deck_urls, \
+    load_tournament_statuses, record_deck_failure, set_tournament_deck_status, \
+    set_tournament_status, set_tournament_total_decks, should_skip_deck, \
+    sync_tournament_decks, tournament_status_counts, unmark_tournament_done, \
+    upsert_deck, upsert_tournament
 from mtg.deck.deckdb_cache import canonical_decklist_id, load_shared_cache, \
     save_shared_cache, seed_ids_from_deck_jsons, seed_urls_from_deck_jsons
 from mtg.deck.scrapers.mtgdecksnet import MtgDecksNetDeckScraper, MtgDecksNetTournamentScraper, \
@@ -201,7 +206,7 @@ def write_failed_report(failed_urls: set[str], path: Path,
 
     Failed decks are retried on the next run (they are never added to the scraped
     cache); a deck that has failed FAILURES_TO_SKIP times across runs is declared
-    permanently gone ('skipped') instead and is then never fetched again.
+    permanently failed ('permanent_failed') instead and is then never fetched again.
     """
     skipped_urls = set(skipped_urls or ())
     failed_urls = set(failed_urls) - skipped_urls
@@ -453,28 +458,32 @@ def scrape_format(fmt: str, limit: int, pages: int, delay: float = 5.0,
                        for u in UrlsStateManager().skipped.get(SCRAPED_KEY, set())}
         if sqlite_conn is not None and tid is not None:
             sync_tournament_decks(sqlite_conn, tid, deck_urls_norm)
+            settled_now = set(skipped_now)
             for url_norm in deck_urls_norm:
                 if url_norm in skipped_now:
                     set_tournament_deck_status(
                         sqlite_conn, tid, url_norm, DECK_STATUS_SKIPPED)
+                    settled_now.add(url_norm)
                 elif url_norm in failed_now:
                     # failure counting is global per deck URL: after
-                    # FAILURES_TO_SKIP failed runs the deck is declared dead
+                    # FAILURES_TO_SKIP failed runs the deck is declared permanent
                     status = record_deck_failure(
                         sqlite_conn, tid, url_norm, FAILURES_TO_SKIP)
-                    if status == DECK_STATUS_SKIPPED:
+                    if status == DECK_STATUS_PERMANENT_FAILED:
                         UrlsStateManager().add_skipped(url_norm)
-                        skipped_now.add(url_norm)
+                        settled_now.add(url_norm)
                         _log.warning(
-                            f"Deck permanently skipped after {FAILURES_TO_SKIP} failed "
+                            f"Deck permanently failed after {FAILURES_TO_SKIP} failed "
                             f"runs: {url_norm!r}")
                 elif url_norm in scraped_now:
                     set_tournament_deck_status(
                         sqlite_conn, tid, url_norm, DECK_STATUS_SCRAPED)
             set_tournament_total_decks(sqlite_conn, tid, tournament["deck_count"])
-        has_failed = any(u in failed_now and u not in skipped_now for u in deck_urls_norm)
+        else:
+            settled_now = set(skipped_now)
+        has_failed = any(u in failed_now and u not in settled_now for u in deck_urls_norm)
         all_scraped = bool(deck_urls_norm) and all(
-            u in scraped_now or u in skipped_now for u in deck_urls_norm)
+            u in scraped_now or u in settled_now for u in deck_urls_norm)
         any_scraped = any(u in scraped_now for u in deck_urls_norm)
         completed = not interrupted and not has_failed and all_scraped
         tournament["done"] = completed

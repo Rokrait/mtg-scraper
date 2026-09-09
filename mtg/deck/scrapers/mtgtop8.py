@@ -9,6 +9,7 @@
 """
 import contextlib
 import logging
+import re
 from datetime import datetime
 from typing import override
 
@@ -73,6 +74,18 @@ class MtgTop8DeckScraper(DeckScraper):
         self._metadata["event"]["date"] = datetime.strptime(date_text.strip(), '%d/%m/%y').date()
         if source_tag := self._soup.find("a", target="_blank"):
             self._metadata["event"]["source"] = source_tag.text.strip()
+        # store the printed market price (Card Kingdom) so the deck's rough cost is kept
+        for nav in self._soup.find_all("div", class_="Nav_buy"):
+            title = nav.find("div", class_="Shop_title")
+            if not title or "Card Kingdom" not in (title.text or ""):
+                continue
+            price_div = nav.find("div", class_=lambda c: c and "Nav_buy_price" in c)
+            if price_div:
+                match = re.search(r"\$\s*([\d.,]+)",
+                                  price_div.get_text(" ", strip=True))
+                if match:
+                    self._metadata["price_paper"] = float(match.group(1).replace(",", ""))
+            break
 
     @override
     def _parse_deck(self) -> None:

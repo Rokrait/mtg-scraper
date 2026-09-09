@@ -44,6 +44,7 @@ from datetime import date as date_cls, timedelta
 
 from mtg import VAR_DIR
 from mtg.deck import dbpaths
+from mtg.deck.cardrules import validate_card_rules
 from mtg.deck.db import find_done_tournament, load_canonical_ids, \
     load_scraped_deck_urls, mark_tournament_done, should_skip_deck, upsert_deck, \
     upsert_tournament
@@ -236,6 +237,10 @@ def deck_to_db_data(deck) -> dict:
     counts = {}
     for entry in entries:
         counts[entry["section"]] = counts.get(entry["section"], 0) + entry["quantity"]
+    # persist the card-count rule check so the deck can be flagged — a deck that
+    # exceeds the copy limit is still kept, but marked "suspicious" for the frontend
+    card_rules = validate_card_rules(deck)
+    deck.metadata["card_rules"] = card_rules
     return {
         "name": deck.name,
         "format": deck.format,
@@ -255,6 +260,7 @@ def deck_to_db_data(deck) -> dict:
         "avg_price_usd": round(deck.avg_price, 2) if deck.avg_price else None,
         "counts": counts,
         "entries": entries,
+        "card_rules": card_rules,
     }
 
 

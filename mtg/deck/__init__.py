@@ -689,14 +689,18 @@ class Deck:
     def _validate_playset(self, playset: list[Card]) -> None:
         card = playset[0]
         if card.is_basic_land or card.allowed_multiples is Ellipsis:
-            pass
-        else:
-            max_playset = self._max_playset_count if card.allowed_multiples is None \
-                else card.allowed_multiples
-            if len(playset) > max_playset:
-                raise InvalidDeck(
-                    f"Too many occurrences of {card.name!r}: "
-                    f"{len(playset)} > {max_playset}")
+            return
+        max_playset = self._max_playset_count if card.allowed_multiples is None \
+            else card.allowed_multiples
+        if len(playset) > max_playset:
+            # A copy-count overshoot is a data-quality warning, not a structural
+            # error — it's usually a site misparse (double-counted entries, or a
+            # singleton Commander list served as 60 cards). Keep the deck and let
+            # card_rules/card_check flag it as suspicious for the frontend instead
+            # of silently dropping the deck (InvalidDeck is reserved for structural
+            # problems: partner-without-commander, redundant commander, etc.).
+            self._metadata.setdefault("card_count_warnings", []).append(
+                f"Too many occurrences of {card.name!r}: {len(playset)} > {max_playset}")
 
     def __repr__(self) -> str:
         reprs = [("name", self.name)] if self.name else []

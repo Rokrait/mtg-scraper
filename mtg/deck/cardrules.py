@@ -3,11 +3,11 @@
     ~~~~~~~~~~~~~~~~~~
     Rule-of-thumb card-count validation to flag suspicious decklists.
 
-    These are *warnings*, not rejections: the Deck parser already hard-rejects
-    decks that exceed a legal play-set (4x non-basic in 60-card formats, 1x
-    non-basic in Commander) via ``Deck._validate_playset``. The checks here only
-    mark a deck as "suspicious" so a too-basic-heavy, oversized or borderline list
-    can be spotted (and re-scraped) rather than silently kept.
+    These are *warnings*, not rejections: the Deck parser records a copy-count
+    overshoot (4x non-basic in 60-card formats, 1x non-basic in Commander) on the
+    deck instead of hard-rejecting it. The checks here mark such a deck, along with
+    a too-basic-heavy, oversized or borderline list, as "suspicious" so it can be
+    spotted (and re-scraped or flagged in the frontend) rather than silently kept.
 
     Signals checked per format:
 

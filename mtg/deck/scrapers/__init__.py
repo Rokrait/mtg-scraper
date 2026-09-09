@@ -179,6 +179,9 @@ class DeckScraper(NestedDeckParser):
         self._soup: BeautifulSoup | None = None  # for HTML-based scraping
         self._clipboard: str | None  = None  # for Selenium-based scraping
         self._data: Json | None = None  # for JSON-based scraping
+        # the last error swallowed by scrape() (e.g. InvalidDeck vs CardNotFound) so
+        # callers can tell a validation warning apart from a hard failure
+        self._last_error: BaseException | None = None
         self._post_init()
 
     def _post_init(self) -> None:
@@ -271,15 +274,18 @@ class DeckScraper(NestedDeckParser):
         """
         if throttled:
             throttle(*self.THROTTLING)
+        self._last_error = None
         try:
             self._pre_parse()
             self._parse_metadata()
             self._parse_deck()
             return self._build_deck()
         except (InvalidDeck, CardNotFound) as err:
+            self._last_error = err
             _log.warning(f"Scraping failed with: {err!r}")
             return None
         except suppressed_errors as err:
+            self._last_error = err
             if isinstance(err, ParsingError) and not isinstance(err, (InvalidDeck, CardNotFound)):
                 err = ScrapingError(str(err), type(self), self.url)
             _log.warning(f"Scraping failed with: {err!r}")

@@ -10,11 +10,14 @@
                             'in_progress' (some decks scraped), or 'done' (all decks
                             within the current cap scraped)
         tournament_decks  — one row per deck link of a tournament with a per-link
-                            ``status``: 'pending', 'scraped', 'failed' or 'skipped';
-                            powers resumable per-tournament scraping. A deck that
-                            fails ``FAILURES_TO_SKIP`` times across runs (e.g. its
-                            page was removed from the site) is marked 'skipped'
-                            and never fetched again.
+                            ``status``: 'pending', 'scraped', 'failed', 'warning',
+                            'skipped', 'permanent_failed' or 'permanent_warning';
+                            powers resumable per-tournament scraping. 'failed' and
+                            'warning' are retried next run (a warning keeps a deck
+                            that built but trips the card-count validation); a deck
+                            that fails/warns ``FAILURES_TO_SKIP``/
+                            ``WARNINGS_TO_PERMANENT`` times across runs is declared
+                            permanent and never fetched again.
         decks             — one row per deck, referenced to its tournament; decks are
                             deduplicated across sites via their canonical decklist ID
 
@@ -67,6 +70,7 @@ CREATE TABLE IF NOT EXISTS tournament_decks (
     status TEXT NOT NULL DEFAULT 'pending',
     scraped_at TEXT,
     attempts INTEGER NOT NULL DEFAULT 0,
+    warning_attempts INTEGER NOT NULL DEFAULT 0,
     UNIQUE(tournament_id, url)
 );
 
@@ -109,11 +113,21 @@ TOURNAMENT_STATUS_DONE = "done"
 # per-deck-link status inside a tournament
 DECK_STATUS_PENDING = "pending"
 DECK_STATUS_SCRAPED = "scraped"
-DECK_STATUS_FAILED = "failed"
-DECK_STATUS_SKIPPED = "skipped"  # permanently gone (e.g. removed from the site)
+DECK_STATUS_FAILED = "failed"  # transient fetch failure — retried next run
+DECK_STATUS_WARNING = "warning"  # built but has card-count quirks (e.g. >4 copies) — or a
+                                 # commander with 2 copies — retried next run
+DECK_STATUS_SKIPPED = "skipped"  # intentionally not stored (e.g. non-paper deck / removed)
+DECK_STATUS_PERMANENT_FAILED = "permanent_failed"  # failed again — never refetched
+DECK_STATUS_PERMANENT_WARNING = "permanent_warning"  # warned again — never refetched
 
-# how many failed scrape attempts across runs it takes to declare a deck dead
+# statuses that never cause a deck to be fetched again
+TERMINAL_DECK_STATUSES = frozenset({
+    DECK_STATUS_SKIPPED, DECK_STATUS_PERMANENT_FAILED, DECK_STATUS_PERMANENT_WARNING,
+})
+
+# how many failed / warned scrape attempts across runs it takes to make a deck permanent
 FAILURES_TO_SKIP = 2
+WARNINGS_TO_PERMANENT = 2
 
 
 def _migrate(conn: sqlite3.Connection) -> None:
@@ -149,6 +163,10 @@ def _migrate(conn: sqlite3.Connection) -> None:
     if "attempts" not in tdeck_cols:
         conn.execute(
             "ALTER TABLE tournament_decks ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
+    if "warning_attempts" not in tdeck_cols:
+        conn.execute(
+            "ALTER TABLE tournament_decks ADD COLUMN warning_attempts "
+            "INTEGER NOT NULL DEFAULT 0")
     # deck links that failed before attempt tracking existed count as one failed attempt
     conn.execute(
         "UPDATE tournament_decks SET attempts=1 WHERE status=? AND attempts=0",
@@ -498,11 +516,12 @@ def load_canonical_ids(conn: sqlite3.Connection) -> set[str]:
 
 
 def load_skipped_deck_urls(conn: sqlite3.Connection) -> set[str]:
-    """Return normalized URLs of deck links declared permanently gone ('skipped')."""
+    """Return normalized URLs of deck links never to be fetched again (terminal states)."""
     try:
+        marks = ",".join("?" * len(TERMINAL_DECK_STATUSES))
         return {u.removesuffix("/").lower() for (u,) in conn.execute(
-            "SELECT DISTINCT url FROM tournament_decks WHERE status=?",
-            (DECK_STATUS_SKIPPED,))}
+            f"SELECT DISTINCT url FROM tournament_decks WHERE status IN ({marks})",
+            (*TERMINAL_DECK_STATUSES,))}
     except sqlite3.OperationalError:
         return set()
 
@@ -604,32 +623,40 @@ def set_tournament_total_decks(conn: sqlite3.Connection, tournament_id: int,
 
 
 def set_tournament_deck_status(conn: sqlite3.Connection, tournament_id: int,
-                               url: str, status: str, attempts: int | None = None,
-                               commit: bool = False) -> None:
-    """Record the scrape status ('pending'/'scraped'/'failed'/'skipped') of one deck link.
+                                url: str, status: str, attempts: int | None = None,
+                                warning_attempts: int | None = None,
+                                commit: bool = False) -> None:
+    """Record the scrape status of one deck link.
 
-    ``attempts`` defaults per status: scraping resets the failure counter to 0,
-    skipping sets it to ``FAILURES_TO_SKIP``, anything else keeps the stored value.
+    ``attempts``/``warning_attempts`` default per status: scraping (success) resets
+    both counters to 0, terminal statuses (skipped / permanent-failed /
+    permanent-warning) pin them to ``FAILURES_TO_SKIP`` / ``WARNINGS_TO_PERMANENT``,
+    anything else keeps the stored values.
     """
     url = url.removesuffix("/").lower()
     now = datetime.now(timezone.utc).isoformat()
-    if attempts is None:
-        if status == DECK_STATUS_SCRAPED:
-            attempts = 0
-        elif status == DECK_STATUS_SKIPPED:
-            attempts = FAILURES_TO_SKIP
-        else:
-            row = conn.execute(
-                "SELECT attempts FROM tournament_decks WHERE tournament_id=? AND url=?",
-                (tournament_id, url)).fetchone()
-            attempts = row[0] if row else 0
+    row = conn.execute(
+        "SELECT attempts, warning_attempts FROM tournament_decks "
+        "WHERE tournament_id=? AND url=?", (tournament_id, url)).fetchone()
+    current_attempts, current_warnings = row if row else (0, 0)
+    if status == DECK_STATUS_SCRAPED:
+        attempts, warning_attempts = 0, 0
+    elif status in TERMINAL_DECK_STATUSES:
+        attempts = attempts if attempts is not None else FAILURES_TO_SKIP
+        warning_attempts = (warning_attempts if warning_attempts is not None
+                            else WARNINGS_TO_PERMANENT)
+    else:
+        attempts = current_attempts if attempts is None else attempts
+        warning_attempts = (current_warnings if warning_attempts is None
+                            else warning_attempts)
     conn.execute("""
-        INSERT INTO tournament_decks (tournament_id, url, status, attempts, scraped_at)
-        VALUES (?, ?, ?, ?, ?)
+        INSERT INTO tournament_decks
+            (tournament_id, url, status, attempts, warning_attempts, scraped_at)
+        VALUES (?, ?, ?, ?, ?, ?)
         ON CONFLICT(tournament_id, url) DO UPDATE SET
             status=excluded.status, attempts=excluded.attempts,
-            scraped_at=excluded.scraped_at
-    """, (tournament_id, url, status, attempts,
+            warning_attempts=excluded.warning_attempts, scraped_at=excluded.scraped_at
+    """, (tournament_id, url, status, attempts, warning_attempts,
           now if status != DECK_STATUS_PENDING else None))
     if commit:
         conn.commit()
@@ -642,24 +669,53 @@ def record_deck_failure(conn: sqlite3.Connection, tournament_id: int, url: str,
 
     The failure counter is global per deck URL (a removed deck page fails in every
     tournament that links it). Once it reaches ``skip_after``, the deck is declared
-    permanently gone: every tournament_decks row for the URL becomes 'skipped' and
-    the scraper never fetches it again.
+    permanently failed — every tournament_decks row for the URL becomes
+    'permanent_failed' and the scraper never fetches it again.
     """
     url = url.removesuffix("/").lower()
     now = datetime.now(timezone.utc).isoformat()
     attempts = (conn.execute(
         "SELECT MAX(attempts) FROM tournament_decks WHERE url=?", (url,)).fetchone()[0]
         or 0) + 1
-    status = DECK_STATUS_SKIPPED if attempts >= skip_after else DECK_STATUS_FAILED
-    conn.execute("""
-        UPDATE tournament_decks SET status=?, attempts=?, scraped_at=?
-        WHERE url=?
-    """, (status, attempts, now, url))
+    status = (DECK_STATUS_PERMANENT_FAILED if attempts >= skip_after
+              else DECK_STATUS_FAILED)
+    conn.execute(
+        "UPDATE tournament_decks SET status=?, attempts=?, scraped_at=? WHERE url=?",
+        (status, attempts, now, url))
     # the current tournament's row must exist (sync_tournament_decks ensures it)
     conn.execute(
         "INSERT OR IGNORE INTO tournament_decks (tournament_id, url, status, attempts, "
         "scraped_at) VALUES (?, ?, ?, ?, ?)",
         (tournament_id, url, status, attempts, now))
+    if commit:
+        conn.commit()
+    return status
+
+
+def record_deck_warning(conn: sqlite3.Connection, tournament_id: int, url: str,
+                        warn_after: int = WARNINGS_TO_PERMANENT,
+                        commit: bool = False) -> str:
+    """Record one more card-count warning for a deck link and return its new status.
+
+    Mirrors :func:`record_deck_failure` but in the warning lane: a deck that builds
+    yet trips the card-count validation (e.g. >4 copies of a card, or a commander
+    deck with 2 copies) is kept but marked 'warning' first; if the next run still
+    warns, it becomes 'permanent_warning' and is never refetched.
+    """
+    url = url.removesuffix("/").lower()
+    now = datetime.now(timezone.utc).isoformat()
+    warned = (conn.execute(
+        "SELECT MAX(warning_attempts) FROM tournament_decks WHERE url=?", (url,)).fetchone()[0]
+        or 0) + 1
+    status = (DECK_STATUS_PERMANENT_WARNING if warned >= warn_after
+              else DECK_STATUS_WARNING)
+    conn.execute(
+        "UPDATE tournament_decks SET status=?, warning_attempts=?, scraped_at=? WHERE url=?",
+        (status, warned, now, url))
+    conn.execute(
+        "INSERT OR IGNORE INTO tournament_decks (tournament_id, url, status, "
+        "warning_attempts, scraped_at) VALUES (?, ?, ?, ?, ?)",
+        (tournament_id, url, status, warned, now))
     if commit:
         conn.commit()
     return status
