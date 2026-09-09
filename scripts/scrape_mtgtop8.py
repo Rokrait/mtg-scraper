@@ -62,7 +62,9 @@ SCRAPED_KEY = "mtgtop8"  # UrlsStateManager channel used for the deck-scraped ca
 
 FORMAT_CODES = {
     "modern": "MO",
-    "commander": "EDH",
+    "commander": "cEDH",
+    "cEDH": "cEDH",
+    "duel": "EDH",
     "pioneer": "PI",
     "legacy": "LE",
     "vintage": "VI",
