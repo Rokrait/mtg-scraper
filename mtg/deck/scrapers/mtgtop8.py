@@ -13,6 +13,7 @@ import re
 from datetime import datetime
 from typing import override
 
+from mtg.deck import CardNotFound
 from mtg.deck.scrapers import DeckScraper, DeckUrlsContainerScraper
 from mtg.utils import extract_int
 from mtg.utils.scrape import ScrapingError
@@ -50,14 +51,17 @@ class MtgTop8DeckScraper(DeckScraper):
                                if tag.find("a", class_="arrow") is None]
         self._metadata["event"] = {}
         self._metadata["event"]["name"] = event_tag.text.strip().removesuffix(" Event")
-        place, name = name_tag.text.strip().split(maxsplit=1)
+        place, deck_title = name_tag.text.strip().split(maxsplit=1)
         self._metadata["event"]["place"] = place
-        if "-" in name:
-            name, author = name.split("-", maxsplit=1)
+        # The deck title is "<place> <Name> - <Author>"; the author is the last
+        # " - " segment, so a name that itself contains "-" (e.g. "Eldrazi Control
+        # - Through the Breach") is kept intact instead of being truncated.
+        if " - " in deck_title:
+            name, author = deck_title.rsplit(" - ", 1)
             self._metadata["name"] = name.strip()
             self._metadata["author"] = author.strip()
         else:
-            self._metadata["name"] = name.strip()
+            self._metadata["name"] = deck_title.strip()
         fmt_tag = self._soup.find("div", class_="meta_arch")
         self._update_fmt(fmt_tag.text.strip().lower())
         star_imgs = [i for i in fmt_tag.find_all("img") if "star" in i.attrs.get("src", "")]
@@ -103,7 +107,16 @@ class MtgTop8DeckScraper(DeckScraper):
                         commander_on = False
                 if "deck_line" in sub_tag.attrs["class"]:
                     quantity, name = sub_tag.text.split(maxsplit=1)
-                    card = self.find_card(name.strip())
+                    try:
+                        card = self.find_card(name.strip())
+                    except CardNotFound:
+                        # MTGTop8 sometimes lists a card it can't resolve as
+                        # "Unknown Card". Keep the rest of the deck, record the
+                        # missing cards, and let the caller flag it as suspicious
+                        # instead of dropping the whole deck.
+                        self._metadata.setdefault("unknown_cards", []).append(
+                            (extract_int(quantity), name.strip()))
+                        continue
                     if commander_on:
                         self._set_commander(card)
                     else:

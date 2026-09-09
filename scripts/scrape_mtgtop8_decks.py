@@ -138,7 +138,7 @@ def process_tournament(conn, fmt: str, tournament: dict, ctrl: AdaptiveDelay,
         st = statuses.get(norm)
         if st in settled:
             continue
-        if norm in scraped_norm:
+        if st is None and norm in scraped_norm:
             set_tournament_deck_status(conn, tid, norm, DECK_STATUS_SCRAPED, commit=True)
             continue
         _log.info(f"[{fmt}] deck {i}/{len(urls)} @ {tournament['name']!r}")
@@ -155,20 +155,29 @@ def process_tournament(conn, fmt: str, tournament: dict, ctrl: AdaptiveDelay,
                 set_tournament_deck_status(conn, tid, norm, DECK_STATUS_SKIPPED, commit=True)
                 continue
             canonical = canonical_decklist_id(deck)
-            if should_skip_deck(conn, canonical, deck.source or ""):
+            fishy = bool(deck.metadata.get("unknown_cards")
+                         or deck.metadata.get("card_count_warnings"))
+            if not fishy and should_skip_deck(conn, canonical, deck.source or ""):
                 set_tournament_deck_status(conn, tid, norm, DECK_STATUS_SCRAPED, commit=True)
                 continue
             db_data = deck_to_db_data(deck)
             upsert_deck(conn, tid, deck, canonical, deck.decklist,
                         db_data["entries"], deck.metadata)
-            set_tournament_deck_status(conn, tid, norm, DECK_STATUS_SCRAPED, commit=True)
-            _log.info(f"[{fmt}] stored {deck.name!r}")
+            if fishy:
+                # The deck built but has warning-ish data (an over-limit copy count,
+                # or an unresolvable "Unknown Card"). Keep it in the DB, mark it
+                # suspicious, and let it be retried once; still fishy -> permanent.
+                status = record_deck_warning(conn, tid, norm)
+                _log.warning(f"[{fmt}] suspicious deck stored on {norm!r} ({status})")
+            else:
+                set_tournament_deck_status(conn, tid, norm, DECK_STATUS_SCRAPED, commit=True)
+                _log.info(f"[{fmt}] stored {deck.name!r}")
+            conn.commit()
         elif isinstance(last_error, InvalidDeck):
-            # built but trips the card-count validation (e.g. >4 copies, or a
-            # commander deck with 2 copies) — keep it, warn first, retry next run
+            # structural InvalidDeck (partner-without-commander, redundant commander,
+            # non-companion) — a copy-count overshoot no longer lands here, it builds
             status = record_deck_warning(conn, tid, norm)
-            _log.warning(f"[{fmt}] card-count warning on {norm!r} ({status}), kept "
-                         f"for a retry")
+            _log.warning(f"[{fmt}] deck warning on {norm!r} ({status}), kept for a retry")
             conn.commit()
         else:
             status = record_deck_failure(conn, tid, norm)

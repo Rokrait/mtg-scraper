@@ -238,8 +238,14 @@ def deck_to_db_data(deck) -> dict:
     for entry in entries:
         counts[entry["section"]] = counts.get(entry["section"], 0) + entry["quantity"]
     # persist the card-count rule check so the deck can be flagged — a deck that
-    # exceeds the copy limit is still kept, but marked "suspicious" for the frontend
+    # exceeds the copy limit or carries unresolvable ("Unknown Card") entries is
+    # still kept, but marked "suspicious" for the frontend
     card_rules = validate_card_rules(deck)
+    unknowns = deck.metadata.get("unknown_cards") or []
+    if unknowns:
+        card_rules["suspicious"] = True
+        card_rules["issues"] = [*(card_rules.get("issues") or [])] + [
+            f"{qty}x {name} (unknown card)" for qty, name in unknowns]
     deck.metadata["card_rules"] = card_rules
     return {
         "name": deck.name,
