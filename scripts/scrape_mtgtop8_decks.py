@@ -1,17 +1,13 @@
 """
     scripts.scrape_mtgtop8_decks.py
     ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-    Scrape ALL decks from MTGTop8 for tournaments in the catalog whose source is NOT one
-    of the dedicated source scrapers (topdeck.gg / Hareruya API / melee.gg).
+    Scrape ALL decks from MTGTop8 for every tournament in the catalog.
 
     Works off the tournament catalog produced by ``scripts/scrape_mtgtop8_tournaments.py``
     (``$MTG_DATA_DIR/tournaments/mtgtop8/<format>/tournaments.db``). For every tournament
-    whose ``metadata.source_url`` is empty or a non-delegated host, it pulls **every** deck
-    the MTGTop8 event page lists (no top-16/32/64 cap) and stores them, tracking per-deck
-    progress in ``tournament_decks`` and the tournament ``status``/``total_decks``.
-
-    Tokens: sources topdeck.gg / api.deck.hareruyamtg.com / melee.gg are **skipped** here —
-    those tournaments are scraped from the source directly in a later pass.
+    it pulls **every** deck the MTGTop8 event page lists (no top-16/32/64 cap) and stores
+    them, tracking per-deck progress in ``tournament_decks`` and the tournament
+    ``status``/``total_decks``.
 
     Resume: per-deck status and committed rows mean an interrupted run (Ctrl+C, crash)
     continues where it left off, finishing the current deck before stopping.
@@ -31,11 +27,9 @@ sys.path.insert(0, str(_ROOT))
 
 import argparse
 import contextlib
-import json
 import logging
 import signal
 import time
-from urllib.parse import urlparse
 
 from mtg.deck import InvalidDeck, dbpaths
 from mtg.deck.db import DECK_STATUS_SCRAPED, DECK_STATUS_SKIPPED, TERMINAL_DECK_STATUSES, \
@@ -51,22 +45,6 @@ from scripts.scrape_mtgtop8 import DECK_URL_TEMPLATE, FORMAT_CODES, deck_to_db_d
 from scripts.scrape_mtgtop8_tournaments import AdaptiveDelay, RateLimitGiveUp
 
 _log = logging.getLogger(__name__)
-
-# tournament sources that have (or will have) their own dedicated scraper — skip here
-DELEGATED_SOURCES = {"topdeck.gg", "api.deck.hareruyamtg.com", "melee.gg", "www.melee.gg", }
-
-
-def source_host(source_url: str | None) -> str | None:
-    if not source_url:
-        return None
-    try:
-        return urlparse(source_url).netloc.lower()
-    except Exception:
-        return None
-
-
-def _delegated(source_url: str | None) -> bool:
-    return (source_host(source_url) or "") in DELEGATED_SOURCES
 
 
 def collect_deck_urls(event_url: str) -> list[str]:
@@ -201,23 +179,17 @@ def process_tournament(conn, fmt: str, tournament: dict, ctrl: AdaptiveDelay,
 
 
 def scrape_decks(fmt: str, conn, limit: int, delay: float) -> int:
-    """Scrape decks for all non-delegated tournaments of ``fmt`` in the catalog."""
+    """Scrape decks for all tournaments of ``fmt`` in the catalog."""
     host = dbpaths.tournament_db_path("mtgtop8", fmt)
     if host is None or not host.exists():
         raise FileNotFoundError(f"tournament catalog not found for {fmt!r}: {host}")
     ctrl = AdaptiveDelay()
     rows = conn.execute(
-        "SELECT id, url, name, metadata, total_decks, status FROM tournaments "
+        "SELECT id, url, name, total_decks, status FROM tournaments "
         "WHERE source='mtgtop8.com' ORDER BY date DESC").fetchall()
     done_count = processed = 0
     try:
-        for rid, url, name, meta_json, total_decks, status in rows:
-            meta = {}
-            with contextlib.suppress(Exception):
-                meta = json.loads(meta_json or "{}")
-            source_url = (meta or {}).get("source_url")
-            if _delegated(source_url):
-                continue  # handled by its own source scraper later
+        for rid, url, name, total_decks, status in rows:
             if status == TOURNAMENT_STATUS_DONE and total_decks:
                 continue  # already fully scraped
             if 0 < limit <= processed:
