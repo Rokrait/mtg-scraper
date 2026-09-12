@@ -63,6 +63,27 @@ def deck_db_dir(fmt: str) -> Path | None:
     return root / "decks" / format_folder(fmt)
 
 
+def source_deck_db_dir(source: str, fmt: str) -> Path | None:
+    """Directory holding a source+format's deck DB ($MTG_DATA_DIR/decks/<source>/<fmt>/).
+
+    Unlike ``deck_db_dir`` this keeps each scraper's decks apart and normalizes the
+    folder name the same way the tournament catalog does (commander/cEDH -> cedh,
+    duel -> edh), so ``tournaments/mtgtop8/edh`` pairs with ``decks/mtgtop8/edh``.
+    """
+    root = data_root()
+    if root is None:
+        return None
+    return root / "decks" / source / _catalog_folder(fmt)
+
+
+def source_deck_db_path(source: str, fmt: str) -> Path | None:
+    """Path of a source+format's deck DB ($MTG_DATA_DIR/decks/<source>/<fmt>/decks.db)."""
+    folder = source_deck_db_dir(source, fmt)
+    if folder is None:
+        return None
+    return folder / DECK_DB_NAME
+
+
 def deck_db_path(fmt: str) -> Path | None:
     """Path of a format's deck DB file ($MTG_DATA_DIR/decks/<fmt>/decks.db), or None."""
     folder = deck_db_dir(fmt)

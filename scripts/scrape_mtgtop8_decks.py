@@ -6,8 +6,11 @@
     Works off the tournament catalog produced by ``scripts/scrape_mtgtop8_tournaments.py``
     (``$MTG_DATA_DIR/tournaments/mtgtop8/<format>/tournaments.db``). For every tournament
     it pulls **every** deck the MTGTop8 event page lists (no top-16/32/64 cap) and stores
-    them, tracking per-deck progress in ``tournament_decks`` and the tournament
-    ``status``/``total_decks``.
+    them in a separate, per-format deck DB
+    (``$MTG_DATA_DIR/decks/mtgtop8/<format>/decks.db``, with commander -> cedh and
+    duel -> edh), tracking per-deck progress in ``tournament_decks`` and the tournament
+    ``status``/``total_decks``. The catalog keeps only the tournament inventory; the deck
+    DB mirrors the tournament rows so the ``decks.tournament_id`` link stays valid.
 
     Resume: per-deck status and committed rows mean an interrupted run (Ctrl+C, crash)
     continues where it left off, finishing the current deck before stopping.
@@ -27,6 +30,7 @@ sys.path.insert(0, str(_ROOT))
 
 import argparse
 import contextlib
+import json
 import logging
 import signal
 import time
@@ -36,7 +40,7 @@ from mtg.deck.db import DECK_STATUS_SCRAPED, DECK_STATUS_SKIPPED, TERMINAL_DECK_
     TOURNAMENT_STATUS_DONE, TOURNAMENT_STATUS_IN_PROGRESS, get_tournament_deck_statuses, \
     load_scraped_deck_urls, record_deck_failure, record_deck_warning, \
     set_tournament_deck_status, set_tournament_status, set_tournament_total_decks, \
-    should_skip_deck, sync_tournament_decks, upsert_deck
+    should_skip_deck, sync_tournament_decks, upsert_deck, upsert_tournament
 from mtg.deck.deckdb_cache import canonical_decklist_id
 from mtg.deck.scrapers.mtgtop8 import MtgTop8DeckScraper
 from mtg.utils.scrape import fetch_soup
@@ -178,26 +182,49 @@ def process_tournament(conn, fmt: str, tournament: dict, ctrl: AdaptiveDelay,
     return all_done
 
 
-def scrape_decks(fmt: str, conn, limit: int, delay: float) -> int:
-    """Scrape decks for all tournaments of ``fmt`` in the catalog."""
+def scrape_decks(fmt: str, cat_conn, deck_conn, limit: int, delay: float) -> int:
+    """Scrape decks for all tournaments of ``fmt`` in the catalog.
+
+    Tournaments are read from the catalog (``cat_conn``) and mirrored into the deck
+    DB (``deck_conn``) so the deck rows can link to a local tournament id. Decks and
+    per-deck progress live in the deck DB; only the tournament ``status``/``total_decks``
+    are written back to the catalog.
+    """
     host = dbpaths.tournament_db_path("mtgtop8", fmt)
     if host is None or not host.exists():
         raise FileNotFoundError(f"tournament catalog not found for {fmt!r}: {host}")
     ctrl = AdaptiveDelay()
-    rows = conn.execute(
-        "SELECT id, url, name, total_decks, status FROM tournaments "
+    rows = cat_conn.execute(
+        "SELECT id, source, url, name, format, date, players, level, metadata, "
+        "total_decks, status FROM tournaments "
         "WHERE source='mtgtop8.com' ORDER BY date DESC").fetchall()
     done_count = processed = 0
     try:
-        for rid, url, name, total_decks, status in rows:
+        for rid, source, url, name, tfmt, date, players, level, metadata, total_decks, \
+                status in rows:
             if status == TOURNAMENT_STATUS_DONE and total_decks:
                 continue  # already fully scraped
             if 0 < limit <= processed:
                 break
             processed += 1
-            completed = process_tournament(conn, fmt,
-                                           {"id": rid, "url": url, "name": name,
+            # mirror the catalog tournament into the deck DB and use its local id
+            meta = None
+            if metadata:
+                with contextlib.suppress(ValueError, TypeError):
+                    meta = json.loads(metadata)
+            deck_tid = upsert_tournament(
+                deck_conn, source or "mtgtop8.com", url, name, tfmt or fmt,
+                date=date, players=players, level=level, metadata=meta)
+            if total_decks:
+                set_tournament_total_decks(deck_conn, deck_tid, total_decks)
+            deck_conn.commit()
+            completed = process_tournament(deck_conn, fmt,
+                                           {"id": deck_tid, "url": url, "name": name,
                                             "total_decks": total_decks}, ctrl, delay)
+            # keep the catalog's lifecycle status in sync so later runs can skip
+            set_tournament_status(cat_conn, rid,
+                                  TOURNAMENT_STATUS_DONE if completed
+                                  else TOURNAMENT_STATUS_IN_PROGRESS, commit=True)
             if completed:
                 done_count += 1
     except RateLimitGiveUp as e:
@@ -218,8 +245,10 @@ def main() -> int:
                         help="seconds between deck fetches (default: 1)")
     parser.add_argument(
         "--sqlite", default=None,
-        help="override catalog DB path (default: the mtgtop8 catalog, e.g. "
-             "data/tournaments/mtgtop8/<format>/tournaments.db)")
+        help="override both DBs with one shared path (legacy): the catalog is read "
+             "from and the decks written to the same file; default keeps them apart "
+             "(catalog at data/tournaments/mtgtop8/<format>/tournaments.db, decks at "
+             "data/decks/mtgtop8/<format>/decks.db)")
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(name)s] %(levelname)s: %(message)s")
@@ -230,24 +259,39 @@ def main() -> int:
         if f not in FORMAT_CODES:
             _log.error(f"Unsupported format: {f!r}. Use: {sorted(FORMAT_CODES)}")
 
-    conns = {}
+    from mtg.deck.db import init_db
+
+    cat_conns: dict = {}
+    deck_conns: dict = {}
     if args.sqlite:
-        from mtg.deck.db import init_db
-        conns = {f: init_db(args.sqlite) for f in valid}
+        # legacy: one shared DB holds the catalog and the decks
+        shared = init_db(args.sqlite)
+        for f in valid:
+            cat_conns[f] = shared
+            deck_conns[f] = shared
+        _log.info(f"Using shared catalog/deck DB: {args.sqlite}")
     else:
         for f in valid:
-            path = dbpaths.tournament_db_path("mtgtop8", f)
-            if path is None or not path.exists():
-                _log.error(f"No tournament catalog for {f!r}: {path} — run "
+            cat_path = dbpaths.tournament_db_path("mtgtop8", f)
+            if cat_path is None or not cat_path.exists():
+                _log.error(f"No tournament catalog for {f!r}: {cat_path} — run "
                            "scrape_mtgtop8_tournaments.py first")
                 return 1
-            from mtg.deck.db import init_db
-            conns[f] = init_db(path)
-            _log.info(f"Using catalog: {path}")
+            deck_path = dbpaths.source_deck_db_path("mtgtop8", f)
+            if deck_path is None:
+                _log.error("No data root found; set MTG_DATA_DIR or pass --sqlite")
+                return 1
+            deck_path.parent.mkdir(parents=True, exist_ok=True)
+            cat_conns[f] = init_db(cat_path)
+            deck_conns[f] = init_db(deck_path)
+            _log.info(f"[{f}] catalog: {cat_path}")
+            _log.info(f"[{f}] decks:   {deck_path}")
 
     for f in valid:
-        scrape_decks(f, conns[f], args.limit, args.delay)
-    for conn in conns.values():
+        scrape_decks(f, cat_conns[f], deck_conns[f], args.limit, args.delay)
+    closing = list({id(c): c for c in
+                    [*cat_conns.values(), *deck_conns.values()]}.values())
+    for conn in closing:
         conn.commit()
         conn.close()
     return 0

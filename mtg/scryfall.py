@@ -1310,11 +1310,18 @@ _oracle_ids_cache, _tcgplayer_ids_cache, _cardmarket_ids_cache, _mtgo_ids_cache 
 @timed("caching cards for fast lookups")
 def _cache_cards() -> None:
     _log.info("Caching cards for fast lookups...")
-    for card in bulk_data():
+    cards = bulk_data()
+    # Index every real card name first so an exact name always wins over a
+    # multiface card's face alias. Otherwise a new split/prepare card whose
+    # back face is a staple (e.g. "Emeritus of Woe // Demonic Tutor") shadows
+    # the standalone "Demonic Tutor" and both deck lines resolve to the same
+    # card (a bogus "2x ... (allowed 1)").
+    for card in cards:
         _names_cache[unidecode(card.name).casefold()] = card
+    for card in cards:
         if card.is_multifaced:
-            _names_cache[unidecode(card.first_face_name).casefold()] = card
-            _names_cache[unidecode(card.second_face_name).casefold()] = card
+            _names_cache.setdefault(unidecode(card.first_face_name).casefold(), card)
+            _names_cache.setdefault(unidecode(card.second_face_name).casefold(), card)
         _scryfall_ids_cache[card.id] = card
         _oracle_ids_cache[card.id] = card
         if card.tcgplayer_id is not None:
