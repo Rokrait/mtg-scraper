@@ -1,5 +1,201 @@
-# mtg
-Scrape data on MtG decks. 
+# mtg-scraper
+
+**Fetch and scrape every data source for the MTG stack.** mtg-scraper downloads
+Scryfall bulk data and card images, scrapes tournament decklists from many
+sites, preconstructed-deck prices, eBay listings and more, then writes the
+result into the shared [mtg-db](../mtg-db) data tree. mtg-db ingests, stores and
+serves it; [mtg-builder](../mtg-builder) is the web UI.
+
+```
+deck sites · Cardmarket · Scryfall · eBay          mtg-db/data          consumers
+        └──────────────► mtg-scraper ─────────►   (store/serve) ────► mtg-builder
+                          (fetch/scrape)                               vision
+```
+
+## Layout
+
+- `mtg/` — the scraper library:
+  - `mtg/scryfall.py` — Oracle-Cards lookup cache + API fallback used while
+    parsing decks (not the bulk ingest pipeline).
+  - `mtg/deck/` — `Deck` model and parsers, ~70 site scrapers
+    (`mtg/deck/scrapers/`), the per-format SQLite store (`mtg/deck/db.py`) and
+    path resolution (`mtg/deck/dbpaths.py`).
+  - `mtg/utils/`, `mtg/yt/` — scraping helpers and YouTube metadata.
+- `scryfall_fetch/` — Scryfall bulk + card-image downloader that fills
+  `mtg-db/data` (it does **not** ingest).
+- `scripts/` — runnable entry points (index below).
+- `ebay/` — standalone eBay listing scraper (own requirements).
+- `frontend/` — small local deck viewer.
+- `data/`, `var/` — local caches/outputs (`var/data`, `var/output`, `var/cache`).
+
+## Where data goes
+
+- Tournament decks / tournaments →
+  `mtg-db/data/decks/<source>/<format>/decks.db` and
+  `mtg-db/data/tournaments/...` (via `mtg/deck/dbpaths.py`; `$MTG_DATA_DIR`
+  overrides, default is the sibling `../mtg-db/data`).
+- Scryfall bulk archives + images → `mtg-db/data/` via `scryfall_fetch`.
+- Precon catalog / Cardmarket checkpoints → `mtg-db/data/precon-source/`.
+- Scrape-time caches, logs and JSON exports → this repo's `var/`.
+
+## Scryfall bulk data + images (`scryfall_fetch`)
+
+Downloads Scryfall data into `mtg-db/data` for mtg-db to ingest. Standard
+library only, so plain `python3` works. Run from this repo.
+
+| Command | What it does |
+| --- | --- |
+| `python3 -m scryfall_fetch fetch-manifest [--out P]` | Cache the bulk-data manifest to `data/bulk-manifest.json`. |
+| `python3 -m scryfall_fetch resolve --bulk TYPE [--manifest P]` | Print a bulk type's download URI, size and encoding. |
+| `python3 -m scryfall_fetch test-download --bulk TYPE [--uri U] [--max-bytes 1m] [--rate 0] [--keep] [--manifest P]` | Range-fetch a small chunk to verify the CDN and rate limit. |
+| `python3 -m scryfall_fetch download-bulk --bulk TYPE [--uri U] [--out P] [--rate 0] [--chunk 1m] [--manifest P]` | Full download with rate limiting; resumes `.part` files. |
+| `python3 -m scryfall_fetch download [--kind art,normal] [--workers 16] [--delay 0.5] [--force] [--limit N] [--db P]` | Download card images from the Scryfall CDN and record their local paths. |
+| `python3 -m scryfall_fetch verify [--kind art,normal] [--fix] [--db P]` | Check every artwork has its file on disk (`--fix` clears stale paths). |
+
+`TYPE` is one of `unique_artwork`, `default_cards`, `all_cards`, `oracle_tags`,
+`art_tags`. Output defaults to `$MTG_DATA_DIR` (sibling `../mtg-db/data`).
+Ingest afterwards in mtg-db: `python3 -m mtg_artdb ingest <file>`,
+`ingest-tags`, or `ingest-precon`.
+
+## Scripts index
+
+Run each with `--help` for the full option list.
+
+| Script | What it does (key options) |
+| --- | --- |
+| `update.py` | Download the MTG Wiki species page + Scryfall Oracle Cards and set data into `var/data/` (scrape-time lookup cache; no options). |
+| `scrape_mtgtop8.py` | Scrape MTGTop8 decks (`--formats`, `--limit`, `--pages`, `--max-age-days`, `--delay`, `--sqlite`). |
+| `scrape_mtgtop8_tournaments.py` | Scrape the MTGTop8 tournament catalog (`--formats`, `--limit`, `--pages`, `--start-page`, `--max-age-days`, `--page-delay`, `--fetch-delay`, `--sqlite`). |
+| `scrape_mtgtop8_decks.py` | Scrape every deck of the catalogued tournaments (`--formats`, `--limit`, `--delay`, `--sqlite`). |
+| `scrape_mtgdecks.py` | Scrape MTGDecks.net decks (`--formats`, `--limit`, `--tournaments`, `--max-decks`, `--max-age-days`, `--force`, `--only-suspicious`, `--list-suspicious`, `--inspect-url`, `--urls-file`, `--deck`, `--login`, `--check-auth`, `--copy-profile`, `--reset-profile`, `--delay`, `--headless`, `--sqlite`). |
+| `scrape_cardmarket_precons.py` | Scrape Cardmarket preconstructed availability (`--catalog-html`, `--catalog-url`, `--output`, `--browser`, `--launch-chrome`, `--chrome-cdp-url`, `--chrome-executable`, `--browser-profile`, `--headless`, `--browser-wait`, `--challenge-wait`, `--delay`, `--per-site`, `--max-expansions`, `--max-pages`, `--expansions`, `--discover-only`, `--fresh`). |
+| `scrape_mtgwtf_precons.py` | Scrape preconstructed decklists from mtg.wtf (`--output`, `--set`, `--type`, `--deck-types-only`, `--limit`, `--delay`, `--timeout`, `--fresh`, `--index-only`). |
+| `update_preconstructed_catalog.py` | Merge the Cardmarket availability JSON into the catalog HTML (`--availability`, `--catalog`, `--output`, `--allow-incomplete`, `--dry-run`). |
+| `import_decks_to_sqlite.py` | Import exported deck JSONs into per-format SQLite (`--json-dir`, `--db`). |
+| `migrate_deck_db.py` | Split a legacy single `data/decks.db` into per-format DBs (`--source`, `--data-dir`, `--overwrite`). |
+| `migrate_mtgtop8_decks.py` | Move MTGTop8 decks from the catalog DBs into the paired decks DBs (`--formats`, `--keep-catalog-rows`, `--dry-run`). |
+| `archive_mtgdecks.py` | Copy/empty `decks/<fmt>/decks.db` into `decks-mtgdecks.db` (archive + reset) (`--formats`). |
+| `deck_stats.py` | Read-only stats for a deck DB (`--db`). |
+| `scrape_tournaments.py` | Legacy/alternate JSONL exporter for tournament URLs or the Goldfish modern metagame (`--format`, `--meta`, URLs…). |
+| `test.py` | Live-URL validity test for the scrapers (no DB writes). |
+| `probe_mtgtop8.py` | Throwaway MTGTop8 probe into `/tmp`. |
+
+## Cardmarket preconstructed-product availability
+
+[`scripts/scrape_cardmarket_precons.py`](scripts/scrape_cardmarket_precons.py)
+discovers every expansion from Cardmarket's `idExpansion` filter and records
+every currently available product under the physical **Preconstructed Decks**
+category. It keeps expansions with no matching product, so Commander-only
+expansions are not accidentally dropped, and follows Cardmarket's `site` page
+parameter when an expansion has more than 30 results.
+
+Use the captured catalog page for expansion discovery, then scrape the filtered
+expansion pages with a browser if Cardmarket rejects ordinary HTTP requests:
+
+```bash
+PYTHONPATH=. .venv/bin/python scripts/scrape_cardmarket_precons.py \
+  --catalog-html "../mtg-db/data/precon-source/cardmarket/page1/Preconstructed Decks _ Cardmarket.html" \
+  --browser \
+  --output var/output/cardmarket_preconstructed_decks.json
+```
+
+The browser mode launches the installed Google Chrome executable, not
+Playwright's bundled test Chromium. It detects the usual macOS/Linux Chrome
+locations automatically; use `--chrome-executable` to override the path.
+When using `--browser-profile`, close that Chrome profile before starting the
+scraper so Chrome does not hold its profile lock.
+
+To use the exact Chrome window that is already open, start Chrome once with
+remote debugging enabled, then attach with `--chrome-cdp-url`. On macOS:
+
+```bash
+osascript -e 'tell application "Google Chrome" to quit'
+mkdir -p "/Users/josh_mac/personal/mtg/mtg-scraper/var/cardmarket-chrome-profile"
+"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
+  --remote-debugging-port=9222 \
+  --user-data-dir="/Users/josh_mac/personal/mtg/mtg-scraper/var/cardmarket-chrome-profile"
+```
+
+Recent Chrome versions require the non-default data directory for remote
+debugging. This opens the installed Chrome application with a persistent
+Cardmarket-specific profile, where the Cloudflare verification can be stored.
+
+Then run the scraper with:
+
+```bash
+PYTHONPATH=. .venv/bin/python scripts/scrape_cardmarket_precons.py \
+  --browser \
+  --chrome-cdp-url http://127.0.0.1:9222 \
+  --browser-wait 10 \
+  --challenge-wait 300 \
+  --output var/output/cardmarket_preconstructed_decks.json
+```
+
+CDP mode reuses an existing non-`chrome://` tab and does not open another
+Chrome instance. The scraper will navigate that tab to each expansion, so it
+is visible for manual Cloudflare verification.
+
+Alternatively, let the scraper manage its own installed Chrome session. It
+launches a dedicated persistent profile, waits for Cloudflare verification,
+scrapes all expansions, and closes only the Chrome process it launched:
+
+```bash
+PYTHONPATH=. .venv/bin/python scripts/scrape_cardmarket_precons.py \
+  --launch-chrome \
+  --browser-wait 10 \
+  --challenge-wait 300 \
+  --delay 2 \
+  --output var/output/cardmarket_preconstructed_decks.json
+```
+
+For a quick expansion-only inventory:
+
+```bash
+PYTHONPATH=. .venv/bin/python scripts/scrape_cardmarket_precons.py \
+  --catalog-html "../mtg-db/data/precon-source/cardmarket/page1/Preconstructed Decks _ Cardmarket.html" \
+  --discover-only \
+  --output var/output/cardmarket_expansions.json
+```
+
+The normal full run writes one JSON file, with one entry per expansion. Each
+entry contains that expansion's products, including an empty `products` list
+when no matching product is currently available:
+
+```json
+{
+  "expansions": [
+    {
+      "id": "1718",
+      "name": "Aether Revolt",
+      "url": "https://www.cardmarket.com/en/Magic/Products/Preconstructed-Decks?...",
+      "pages": 1,
+      "products": [
+        {
+          "name": "\"Ajani, Valiant Protector\" Planeswalker Deck",
+          "price_from": "13,00 €",
+          "price_eur": 13.0,
+          "available": true
+        }
+      ]
+    }
+  ]
+}
+```
+
+There is no duplicate top-level product list and no separate JSON file per
+expansion. Cardmarket may return HTTP 403 or a browser challenge; in that case use `--browser-profile` with a normal
+Chromium profile that can open Cardmarket, and keep the request delay enabled.
+The output is written as a resumable checkpoint after every expansion. Each
+expansion has a `scraped` flag; rerunning the same command skips expansions
+already marked `true`. Use `--fresh` to ignore the existing checkpoint.
+The browser scraper waits five seconds after each expansion/page navigation
+before reading the rendered product grid. Increase this when Cloudflare or
+Cardmarket is slow, for example with `--browser-wait 10`.
+
+In headed mode, if Cloudflare appears, the browser remains open for manual
+verification for up to three minutes. Increase that window with
+`--challenge-wait 300` if needed. Headless mode cannot complete a manual
+challenge.
 
 ## eBay MTG auctions
 
