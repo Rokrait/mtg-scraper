@@ -36,6 +36,8 @@ deck sites · Cardmarket · Scryfall · eBay          mtg-db/data          consu
   overrides, default is the sibling `../mtg-db/data`).
 - Scryfall bulk archives + images → `mtg-db/data/` via `scryfall_fetch`.
 - Precon catalog / Cardmarket checkpoints → `mtg-db/data/precon-source/`.
+- Combo scrape → `var/output/mtgpics_combos.json`, then
+  `mtg-db/data/combos/combos.db` via `mtg_artdb ingest-combos`.
 - Scrape-time caches, logs and JSON exports → this repo's `var/`.
 
 ## Scryfall bulk data + images (`scryfall_fetch`)
@@ -70,6 +72,7 @@ Run each with `--help` for the full option list.
 | `scrape_mtgdecks.py` | Scrape MTGDecks.net decks (`--formats`, `--limit`, `--tournaments`, `--max-decks`, `--max-age-days`, `--force`, `--only-suspicious`, `--list-suspicious`, `--inspect-url`, `--urls-file`, `--deck`, `--login`, `--check-auth`, `--copy-profile`, `--reset-profile`, `--delay`, `--headless`, `--sqlite`). |
 | `scrape_cardmarket_precons.py` | Scrape Cardmarket preconstructed availability (`--catalog-html`, `--catalog-url`, `--output`, `--browser`, `--launch-chrome`, `--chrome-cdp-url`, `--chrome-executable`, `--browser-profile`, `--headless`, `--browser-wait`, `--challenge-wait`, `--delay`, `--per-site`, `--max-expansions`, `--max-pages`, `--expansions`, `--discover-only`, `--fresh`). |
 | `scrape_mtgwtf_precons.py` | Scrape preconstructed decklists from mtg.wtf (`--output`, `--set`, `--type`, `--deck-types-only`, `--limit`, `--delay`, `--timeout`, `--fresh`, `--index-only`). |
+| `scrape_mtgpics_combos.py` | Scrape the mtgpics.com combo database (`--output`, `--query`, `--delay`, `--timeout`, `--max-pages`, `--fresh`). |
 | `update_preconstructed_catalog.py` | Merge the Cardmarket availability JSON into the catalog HTML (`--availability`, `--catalog`, `--output`, `--allow-incomplete`, `--dry-run`). |
 | `import_decks_to_sqlite.py` | Import exported deck JSONs into per-format SQLite (`--json-dir`, `--db`). |
 | `migrate_deck_db.py` | Split a legacy single `data/decks.db` into per-format DBs (`--source`, `--data-dir`, `--overwrite`). |
@@ -79,6 +82,33 @@ Run each with `--help` for the full option list.
 | `scrape_tournaments.py` | Legacy/alternate JSONL exporter for tournament URLs or the Goldfish modern metagame (`--format`, `--meta`, URLs…). |
 | `test.py` | Live-URL validity test for the scrapers (no DB writes). |
 | `probe_mtgtop8.py` | Throwaway MTGTop8 probe into `/tmp`. |
+
+## Combo database (mtgpics.com)
+
+[`scripts/scrape_mtgpics_combos.py`](scripts/scrape_mtgpics_combos.py) scrapes
+the curated combo database from [mtgpics.com](https://www.mtgpics.com/combos).
+It walks every page of the combo search and records, per combo, the cards it
+needs (with quantities and generic placeholders like "Land"), the mana colours
+it uses and its classification (Win / Lock / Infinite / Threat / Synergy /
+Clone / Obsolete / Does not work), plus the formats it is legal in and how many
+mtgtop8 decks run it. The default query covers every classification at
+`rare_sel=M`; override it with `--query` (without `page_nb`).
+
+The scrape is a resumable JSON checkpoint (`var/output/mtgpics_combos.json`),
+rewritten after every page, so an interrupted run resumes on the next page.
+It is then ingested into mtg-db's `data/combos/combos.db`:
+
+```bash
+# scrape all 1900+ pages (~38k combos; resumable)
+PYTHONPATH=. .venv/bin/python scripts/scrape_mtgpics_combos.py
+
+# quick test run (first 2 pages)
+PYTHONPATH=. .venv/bin/python scripts/scrape_mtgpics_combos.py --max-pages 2
+
+# ingest the checkpoint in mtg-db
+cd ../mtg-db
+python3 -m mtg_artdb ingest-combos
+```
 
 ## Cardmarket preconstructed-product availability
 
