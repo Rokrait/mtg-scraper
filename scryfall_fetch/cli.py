@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import subprocess
+import sys
 from pathlib import Path
 
 from . import config
@@ -118,8 +120,8 @@ def _cmd_download(args) -> None:
     conn = connect(_db_path(args))
     kinds = tuple(args.kind.split(","))
     for kind in kinds:
-        if kind not in ("art", "normal"):
-            raise SystemExit(f"unknown kind {kind!r}; use art,normal")
+        if kind not in ("art", "normal", "printing"):
+            raise SystemExit(f"unknown kind {kind!r}; use art,normal,printing")
     stats = download_images(
         conn, kinds=kinds, workers=args.workers, force=args.force,
         limit=args.limit, delay=args.delay,
@@ -134,21 +136,121 @@ def _cmd_verify(args) -> None:
     conn = connect(_db_path(args))
     kinds = tuple(args.kind.split(","))
     for kind in kinds:
-        if kind not in ("art", "normal"):
-            raise SystemExit(f"unknown kind {kind!r}; use art,normal")
+        if kind not in ("art", "normal", "printing"):
+            raise SystemExit(f"unknown kind {kind!r}; use art,normal,printing")
     stats = verify_images(conn, kinds=kinds, fix=args.fix)
     for kind in kinds:
         s = stats[kind]
         print(f"{kind:<7}: {s['files']:,}/{s['expected']:,} files on disk "
               f"({len(s['missing']):,} missing)")
-        for illustration_id in s["missing"][:10]:
-            print(f"  missing: {illustration_id}")
+        for missing_id in s["missing"][:10]:
+            print(f"  missing: {missing_id}")
         if len(s["missing"]) > 10:
             print(f"  ... and {len(s['missing']) - 10:,} more")
     if any(stats[k]["missing"] for k in kinds):
         print("run `download --kind <kind>` to fetch the missing images")
     if args.fix:
         print("cleared stale/missing paths in the database")
+    conn.close()
+
+
+def _bulk_target(uri: str) -> Path:
+    return config.DATA_DIR / Path(uri.split("?", 1)[0]).name
+
+
+def _download_bulk(bulk: str, entry: dict, rate: int, chunk: int) -> Path:
+    """Download one bulk type, skipping when the local file already matches."""
+    uri = entry.get("download_uri")
+    if not uri:
+        raise SystemExit(f"no download_uri resolved for bulk type {bulk!r}")
+    size = entry.get("size")
+    size_txt = f"{size / 1e6:8.1f} MB" if isinstance(size, (int, float)) else "       ?"
+    print(f"  {bulk:<15} updated {entry.get('updated_at', '-')}  {size_txt}")
+    out = _bulk_target(uri)
+    if (isinstance(size, (int, float)) and out.is_file()
+            and out.stat().st_size == size):
+        print(f"  {bulk:<15} already up to date -> {out.name}")
+        return out
+    stats = download_bulk_file(uri, out, rate_bps=rate, chunk_size=chunk)
+    print(f"  {bulk:<15} -> {out} ({stats['bytes'] / 1e6:.1f} MB)")
+    return out
+
+
+def _cmd_update(args) -> None:
+    """One-shot Scryfall refresh: manifest, bulk data, optional ingest + images."""
+    from .download import connect, download_images
+
+    rate = parse_rate(args.rate)
+    chunk = parse_rate(args.chunk)
+    manifest_path = config.DATA_DIR / MANIFEST_FILENAME
+
+    print("[1/4] fetching bulk-data manifest")
+    manifest = fetch_manifest(out_path=manifest_path)
+    print(f"      {len(manifest.get('data', []))} bulk types -> {manifest_path}")
+
+    bulks = ["all_cards"] if args.skip_artwork else ["unique_artwork", "all_cards"]
+    files: list[Path] = []
+    print("[2/4] resolving and downloading bulk data")
+    for bulk in bulks:
+        entry = resolve_entry(manifest, bulk)
+        files.append(_download_bulk(bulk, entry, rate, chunk))
+
+    if not args.ingest:
+        print("[3/4] skipping ingest (pass --ingest to run mtg_artdb ingest)")
+    else:
+        print("[3/4] ingesting into artdb (mtg_artdb)")
+        repo = config.MTG_ROOT / "mtg-db"
+        cmd = [sys.executable, "-m", "mtg_artdb", "ingest", *[str(f) for f in files]]
+        if args.langs is not None:
+            cmd += ["--langs", args.langs]
+        if not (repo / "mtg_artdb").is_dir():
+            raise SystemExit(f"mtg-db repo not found at {repo}; cannot ingest")
+        subprocess.run(cmd, cwd=repo, check=True)
+
+    if not args.images:
+        print("[4/4] skipping images (pass --images to download art,normal,printing)")
+    else:
+        print("[4/4] downloading images (art,normal,printing)")
+        conn = connect(_db_path(args))
+        stats = download_images(
+            conn, kinds=("art", "normal", "printing"),
+            workers=args.workers, force=args.force, delay=args.delay,
+        )
+        print(f"      {stats['done']} downloaded, {stats['failed']} failed")
+        for error in stats["errors"][:20]:
+            print(f"        - {error}")
+        conn.close()
+
+    print("Scryfall update complete.")
+
+
+def _print_verify(kinds, stats) -> None:
+    for kind in kinds:
+        s = stats[kind]
+        print(f"  {kind:<9}: {s['files']:,}/{s['expected']:,} files on disk "
+              f"({len(s['missing']):,} missing)")
+
+
+def _cmd_update_images(args) -> None:
+    """Download all image kinds, then verify every file is on disk."""
+    conn = connect(_db_path(args))
+    kinds = tuple(args.kind.split(","))
+    for kind in kinds:
+        if kind not in ("art", "normal", "printing"):
+            raise SystemExit(f"unknown kind {kind!r}; use art,normal,printing")
+
+    print(f"downloading images: {', '.join(kinds)}")
+    stats = download_images(
+        conn, kinds=kinds, workers=args.workers, force=args.force,
+        limit=args.limit, delay=args.delay,
+    )
+    print(f"  downloaded {stats['done']}, failed {stats['failed']}")
+    for error in stats["errors"][:20]:
+        print(f"    - {error}")
+
+    print("verifying images")
+    vstats = verify_images(conn, kinds=kinds, fix=args.fix)
+    _print_verify(kinds, vstats)
     conn.close()
 
 
@@ -191,8 +293,42 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--manifest", help=f"manifest path (default: data/{MANIFEST_FILENAME})")
     p.set_defaults(func=_cmd_download_bulk)
 
+    p = sub.add_parser("update",
+                       help="one-shot refresh: manifest, bulk data, optional ingest + images")
+    p.add_argument("--rate", default="8m", help="bulk download rate limit (default: 8m)")
+    p.add_argument("--chunk", default="1m", help="bulk read chunk size (default: 1m)")
+    p.add_argument("--skip-artwork", action="store_true",
+                   help="download only all_cards (skip unique_artwork)")
+    p.add_argument("--ingest", action="store_true",
+                   help="run `mtg_artdb ingest` on the downloaded files (mtg-db repo)")
+    p.add_argument("--langs", default=None,
+                   help="pass --langs to mtg_artdb ingest ('' = every language)")
+    p.add_argument("--images", action="store_true",
+                   help="download art,normal,printing images after the bulk step")
+    p.add_argument("--workers", type=int, default=16, help="image download workers")
+    p.add_argument("--delay", type=float, default=0.1,
+                   help="seconds between image CDN requests (default: 0.1)")
+    p.add_argument("--force", action="store_true", help="re-download existing images")
+    p.add_argument("--db", help="artdb path (default: data/scryfall-images/artdb.sqlite)")
+    p.set_defaults(func=_cmd_update)
+
+    p = sub.add_parser("update-images",
+                       help="download all image kinds, then verify them")
+    p.add_argument("--kind", default="art,normal,printing",
+                   help="comma-separated: art,normal,printing (default: all three)")
+    p.add_argument("--workers", type=int, default=16)
+    p.add_argument("--delay", type=float, default=0.1,
+                   help="seconds between CDN requests, globally (default: 0.1)")
+    p.add_argument("--force", action="store_true", help="re-download existing files")
+    p.add_argument("--limit", type=int, help="only process N rows (for testing)")
+    p.add_argument("--fix", action="store_true",
+                   help="clear stale/missing paths so a later run re-fetches them")
+    p.add_argument("--db", help="artdb path (default: data/scryfall-images/artdb.sqlite)")
+    p.set_defaults(func=_cmd_update_images)
+
     p = sub.add_parser("download", help="download artwork images from the Scryfall CDN")
-    p.add_argument("--kind", default="art,normal", help="comma-separated: art,normal")
+    p.add_argument("--kind", default="art,normal",
+                   help="comma-separated: art,normal,printing (printing = full card per printing)")
     p.add_argument("--workers", type=int, default=16)
     p.add_argument("--delay", type=float, default=0.5,
                    help="seconds between CDN requests, globally (default: 0.5, 0 = none)")
@@ -203,7 +339,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("verify",
                        help="verify downloaded image files exist for all artworks")
-    p.add_argument("--kind", default="art,normal", help="comma-separated: art,normal")
+    p.add_argument("--kind", default="art,normal",
+                   help="comma-separated: art,normal,printing")
     p.add_argument("--fix", action="store_true",
                    help="clear DB paths for missing files so `download` re-fetches them")
     p.add_argument("--db", help="artdb path (default: data/scryfall-images/artdb.sqlite)")

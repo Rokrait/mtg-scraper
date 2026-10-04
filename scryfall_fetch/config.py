@@ -1,8 +1,10 @@
 """Paths and URLs for the Scryfall fetcher.
 
 Everything is written into the centralized mtg-db data tree (``$MTG_DATA_DIR``
-or the sibling ``../mtg-db/data``); mtg-db then ingests it. The fetcher never
-creates or migrates database schema.
+or the sibling ``../mtg-db/data``); mtg-db then ingests it. The fetcher does not
+own the schema; the only migration it performs is a defensive
+``ALTER TABLE printings ADD COLUMN normal_path`` so the ``printing`` image kind
+can record per-printing full-card paths (mtg-db also adds this column).
 """
 
 from __future__ import annotations
