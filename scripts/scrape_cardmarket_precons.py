@@ -24,6 +24,11 @@ from pathlib import Path
 
 from bs4 import BeautifulSoup
 
+from mtg.deck.scrapers.cardmarket_base import (
+    DEFAULT_CHROME_PROFILE,
+    copy_chrome_profile,
+    reset_chrome_profile,
+)
 from mtg.deck.scrapers.cardmarket_precons import (
     BASE_URL,
     CardmarketPreconstructedScraper,
@@ -212,8 +217,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="launch installed Chrome automatically and close it when scraping finishes")
     parser.add_argument(
         "--chrome-user-data-dir",
-        default="var/cardmarket-chrome-profile",
+        default=DEFAULT_CHROME_PROFILE,
         help="persistent profile directory for --launch-chrome (default: %(default)s)")
+    parser.add_argument(
+        "--copy-chrome-profile", action="store_true",
+        help="copy your normal Chrome profile (theme, cookies, Cloudflare clearance) into "
+             "--chrome-user-data-dir and exit; quit Chrome first")
+    parser.add_argument(
+        "--reset-chrome-profile", action="store_true",
+        help="delete the persistent Chrome profile at --chrome-user-data-dir and exit")
+    parser.add_argument(
+        "--chrome-source-profile",
+        help="override your normal Chrome user-data directory used by --copy-chrome-profile")
     parser.add_argument(
         "--browser-wait", type=float, default=5.0,
         help="seconds to wait after each browser navigation before scraping (default: %(default)s)")
@@ -230,6 +245,13 @@ def main() -> int:
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+
+    if args.copy_chrome_profile:
+        copy_chrome_profile(args.chrome_source_profile, args.chrome_user_data_dir)
+        return 0
+    if args.reset_chrome_profile:
+        reset_chrome_profile(args.chrome_user_data_dir)
+        return 0
 
     scraper = CardmarketPreconstructedScraper(
         args.catalog_url,
@@ -253,7 +275,7 @@ def main() -> int:
             soup = BeautifulSoup(args.catalog_html.read_bytes(), "lxml")
             expansions = scraper.discover_expansions(soup)
         else:
-            soup = scraper._fetch(args.catalog_url)
+            soup = scraper.fetch(args.catalog_url)
             expansions = scraper.discover_expansions(soup)
     except BaseException:
         # The browser may have been launched while fetching the catalog. Make

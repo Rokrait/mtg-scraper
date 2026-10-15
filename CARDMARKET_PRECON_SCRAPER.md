@@ -28,10 +28,11 @@ cd /Users/josh_mac/personal/mtg/mtg-scraper
 ## First-time setup
 
 The repository already has a virtual environment at `.venv`. If it does not
-exist, create it first:
+exist, create it first with **Python 3.13** (`brew install python@3.13` on
+macOS), so the pinned wheels resolve:
 
 ```bash
-python3 -m venv .venv
+python3.13 -m venv .venv
 ```
 
 Activate it and install the repository dependencies:

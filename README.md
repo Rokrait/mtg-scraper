@@ -28,6 +28,20 @@ deck sites · Cardmarket · Scryfall · eBay          mtg-db/data          consu
 - `frontend/` — small local deck viewer.
 - `data/`, `var/` — local caches/outputs (`var/data`, `var/output`, `var/cache`).
 
+## Python version
+
+Use **Python 3.13**. If your default `python3` is newer (for example 3.14 via
+Homebrew), create the venv with an explicit interpreter so the pinned wheels
+resolve:
+
+```bash
+python3.13 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+```
+
+On macOS, install it first with `brew install python@3.13`. (`requirements.txt`
+pins were refreshed so a clean install resolves on 3.13.)
+
 ## Where data goes
 
 - Tournament decks / tournaments →
@@ -73,6 +87,7 @@ Run each with `--help` for the full option list.
 | `scrape_mtgtop8_decks.py` | Scrape every deck of the catalogued tournaments (`--formats`, `--limit`, `--delay`, `--sqlite`). |
 | `scrape_mtgdecks.py` | Scrape MTGDecks.net decks (`--formats`, `--limit`, `--tournaments`, `--max-decks`, `--max-age-days`, `--force`, `--only-suspicious`, `--list-suspicious`, `--inspect-url`, `--urls-file`, `--deck`, `--login`, `--check-auth`, `--copy-profile`, `--reset-profile`, `--delay`, `--headless`, `--sqlite`). |
 | `scrape_cardmarket_precons.py` | Scrape Cardmarket preconstructed availability (`--catalog-html`, `--catalog-url`, `--output`, `--browser`, `--launch-chrome`, `--chrome-cdp-url`, `--chrome-executable`, `--browser-profile`, `--headless`, `--browser-wait`, `--challenge-wait`, `--delay`, `--per-site`, `--max-expansions`, `--max-pages`, `--expansions`, `--discover-only`, `--fresh`). |
+| `scrape_cardmarket_user_offers.py` | Search a Cardmarket seller's Singles offers for a wants list (`--user-url`/`--user`, `--wants-file`/`--wants`/`--card`, `--filter`, `--output`, `--max-pages`, `--delay`, `--dump-html`, plus the same browser/Cloudflare flags as the precon scraper). |
 | `scrape_mtgwtf_precons.py` | Scrape preconstructed decklists from mtg.wtf (`--output`, `--set`, `--type`, `--deck-types-only`, `--limit`, `--delay`, `--timeout`, `--fresh`, `--index-only`). |
 | `scrape_mtgpics_combos.py` | Scrape the mtgpics.com combo database (`--output`, `--query`, `--delay`, `--timeout`, `--max-pages`, `--fresh`). |
 | `update_preconstructed_catalog.py` | Merge the Cardmarket availability JSON into the catalog HTML (`--availability`, `--catalog`, `--output`, `--allow-incomplete`, `--dry-run`). |
@@ -228,6 +243,93 @@ In headed mode, if Cloudflare appears, the browser remains open for manual
 verification for up to three minutes. Increase that window with
 `--challenge-wait 300` if needed. Headless mode cannot complete a manual
 challenge.
+
+## Cardmarket seller offers search
+
+[`scripts/scrape_cardmarket_user_offers.py`](scripts/scrape_cardmarket_user_offers.py)
+searches one or more sellers' **Singles** offers for a wants list in a single
+browser session (so the Cloudflare check is solved once) and reports, per card,
+which seller has it, how many copies, and for how much. The JSON output contains
+a per-card seller matrix plus a **buying plan** grouped by seller.
+
+```bash
+PYTHONPATH=. .venv/bin/python scripts/scrape_cardmarket_user_offers.py \
+  --user-url "https://www.cardmarket.com/en/Magic/Users/cernyrytir/Offers/Singles" \
+  --user-url "https://www.cardmarket.com/en/Magic/Users/SomeOtherShop/Offers/Singles" \
+  --user SomeThirdShop \
+  --filter idLanguages=1 --filter condition=5 --filter sortBy=price_asc \
+  --wants-file wants.txt \
+  --launch-chrome \
+  --output var/output/cardmarket_user_offers.json
+```
+
+`--user-url` and `--user` are repeatable and can be mixed; `--users-file FILE`
+reads one seller URL or username per line (`-` = stdin). The filters are exactly
+the seller-page query parameters, so you can also paste a whole filtered URL with
+`--user-url` and drop `--filter`. A wants file is one card per line with an
+optional leading quantity (tab or spaces):
+
+```text
+3	Vines of Vastwood
+1	Naturalize
+	1	Archon of Falling Stars
+```
+
+`--wants` accepts the list inline and `--card "3 Vines of Vastwood"` (repeatable)
+adds single entries. Cardmarket search is fuzzy, so each result is tagged with
+`name_match`; the availability totals only count name matches. In the plan each
+card is assigned to the cheapest seller that can cover the wanted quantity (or
+the seller that covers the most when none can), and the per-seller blocks list
+what to buy from each shop.
+
+```json
+{
+  "sellers": ["cernyrytir", "SomeOtherShop"],
+  "cards": [
+    {
+      "query": "Vines of Vastwood", "wanted": 3, "available": true,
+      "best_seller": "cernyrytir", "best_total_eur": 5.97,
+      "sellers": [
+        { "seller": "cernyrytir", "available_copies": 16, "cheapest_total_eur": 5.97, "enough": true, "offers": [] },
+        { "seller": "SomeOtherShop", "available_copies": 0, "cheapest_total_eur": null, "enough": false, "offers": [] }
+      ]
+    }
+  ],
+  "plan": {
+    "sellers": [
+      { "seller": "cernyrytir", "items": [{ "query": "Vines of Vastwood", "take": 3, "unit_eur": 1.99, "total_eur": 5.97 }], "total_eur": 5.97, "cards": 1 }
+    ],
+    "total_eur": 5.97, "cards_covered": 1, "cards_missing": 0
+  }
+}
+```
+
+The seller page is Cloudflare-protected like the precon catalog, so use
+`--launch-chrome` (or `--browser-profile`) and solve the "verify you are human"
+challenge in the open window. `--launch-chrome` runs on
+`var/cardmarket-chrome-profile`, a **separate** profile — so it starts light and
+without your cookies. To reuse your normal Chrome (dark theme, logins and any
+existing Cloudflare clearance), copy that profile once:
+
+```bash
+# 1. quit Chrome completely, then copy your real profile
+PYTHONPATH=. .venv/bin/python scripts/scrape_cardmarket_user_offers.py \
+  --copy-chrome-profile
+# 2. run on the copied profile (Cloudflare via --launch-chrome)
+PYTHONPATH=. .venv/bin/python scripts/scrape_cardmarket_user_offers.py \
+  --user-url "https://www.cardmarket.com/en/Magic/Users/cernyrytir/Offers/Singles" \
+  --filter idLanguages=1 --filter condition=5 --filter sortBy=price_asc \
+  --wants-file wants.txt --launch-chrome \
+  --output var/output/cardmarket_user_offers.json
+```
+
+`--copy-chrome-profile` refuses to run while Chrome is open or if the scraper
+profile already exists; use `--reset-chrome-profile` to delete it and start over.
+Both commands also accept `--chrome-user-data-dir`/`--chrome-source-profile`, and
+the preconstructed-product scraper supports the same two flags. Use
+`--dump-html DIR` to save the rendered pages when you need to verify the
+offer-row markup. The mtg-builder **/market** page wraps this scraper in a
+UI.
 
 ## eBay MTG auctions
 
