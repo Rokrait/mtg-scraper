@@ -88,6 +88,7 @@ Run each with `--help` for the full option list.
 | `scrape_mtgdecks.py` | Scrape MTGDecks.net decks (`--formats`, `--limit`, `--tournaments`, `--max-decks`, `--max-age-days`, `--force`, `--only-suspicious`, `--list-suspicious`, `--inspect-url`, `--urls-file`, `--deck`, `--login`, `--check-auth`, `--copy-profile`, `--reset-profile`, `--delay`, `--headless`, `--sqlite`). |
 | `scrape_cardmarket_precons.py` | Scrape Cardmarket preconstructed availability (`--catalog-html`, `--catalog-url`, `--output`, `--browser`, `--launch-chrome`, `--chrome-cdp-url`, `--chrome-executable`, `--browser-profile`, `--headless`, `--browser-wait`, `--challenge-wait`, `--delay`, `--per-site`, `--max-expansions`, `--max-pages`, `--expansions`, `--discover-only`, `--fresh`). |
 | `scrape_cardmarket_user_offers.py` | Search a Cardmarket seller's Singles offers for a wants list (`--user-url`/`--user`, `--wants-file`/`--wants`/`--card`, `--filter`, `--output`, `--max-pages`, `--delay`, `--dump-html`, plus the same browser/Cloudflare flags as the precon scraper). |
+| `scrape_cardmarket_wants.py` | Export your logged-in Cardmarket wants list (optionally filtered with `--name`) as a `qty<TAB>name` wants file (`--url`, `--name`, `--filter`, `--output`, `--max-pages`, `--delay`, plus the browser/Cloudflare/profile flags). |
 | `scrape_mtgwtf_precons.py` | Scrape preconstructed decklists from mtg.wtf (`--output`, `--set`, `--type`, `--deck-types-only`, `--limit`, `--delay`, `--timeout`, `--fresh`, `--index-only`). |
 | `scrape_mtgpics_combos.py` | Scrape the mtgpics.com combo database (`--output`, `--query`, `--delay`, `--timeout`, `--max-pages`, `--fresh`). |
 | `update_preconstructed_catalog.py` | Merge the Cardmarket availability JSON into the catalog HTML (`--availability`, `--catalog`, `--output`, `--allow-incomplete`, `--dry-run`). |
@@ -330,6 +331,41 @@ the preconstructed-product scraper supports the same two flags. Use
 `--dump-html DIR` to save the rendered pages when you need to verify the
 offer-row markup. The mtg-builder **/market** page wraps this scraper in a
 UI.
+
+## Cardmarket wants list
+
+[`scripts/scrape_cardmarket_wants.py`](scripts/scrape_cardmarket_wants.py)
+exports your signed-in Cardmarket wants list as a wants file that feeds directly
+into the seller-offers search above — effectively Cardmarket's Shopping Wizard,
+but limited to the sellers you choose.
+
+```bash
+# copy a logged-in Chrome profile once (quit Chrome first)
+PYTHONPATH=. .venv/bin/python scripts/scrape_cardmarket_wants.py --copy-chrome-profile
+
+# export every want…
+PYTHONPATH=. .venv/bin/python scripts/scrape_cardmarket_wants.py \
+  --launch-chrome --output var/output/cardmarket_wants.txt
+
+# …or only wants whose name contains "new"
+PYTHONPATH=. .venv/bin/python scripts/scrape_cardmarket_wants.py \
+  --name new --launch-chrome --output var/output/cardmarket_wants.txt
+
+# then search your sellers for every wanted card
+PYTHONPATH=. .venv/bin/python scripts/scrape_cardmarket_user_offers.py \
+  --user Iranoctis --user AnotherShop \
+  --filter idLanguages=1 --filter condition=5 --filter sortBy=price_asc \
+  --wants-file var/output/cardmarket_wants.txt --launch-chrome \
+  --output var/output/cardmarket_seller_search.json
+```
+
+The wants page (`https://www.cardmarket.com/en/Magic/Wants`) needs a login. Use
+a Chrome profile that is logged in (copy your real one with
+`--copy-chrome-profile`); if the browser opens on the login page, log in there
+and the scraper reads the table once it appears. `--name` adds a `name=` filter;
+pass a full filtered URL with `--url` if the site uses a different parameter.
+The output is one `<qty>TAB<name>` line per want; use `--output …json` for the
+full report (count, total cards, expansions).
 
 ## eBay MTG auctions
 
