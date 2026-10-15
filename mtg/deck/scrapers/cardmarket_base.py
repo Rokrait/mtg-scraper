@@ -199,6 +199,7 @@ class CardmarketFetcher:
             "User-Agent": "Mozilla/5.0 (compatible; mtg-scraper/1.0; +https://github.com/)"
         })
         self._last_request_at: float | None = None
+        self.last_url: str | None = None
         self._playwright = None
         self._browser = None
         self._browser_page = None
@@ -284,6 +285,7 @@ class CardmarketFetcher:
         response.raise_for_status()
         if not response.text:
             raise RuntimeError(f"Cardmarket returned an empty page: {url}")
+        self.last_url = response.url
         return BeautifulSoup(response.content, "lxml")
 
     def _browser_content(self) -> str:
@@ -410,6 +412,7 @@ class CardmarketFetcher:
                     "Try a normal browser profile with --browser-profile or increase "
                     "--challenge-wait, or use --challenge-wait 0 to wait indefinitely")
         self._last_request_at = time.monotonic()
+        self.last_url = self._browser_page.url
         return BeautifulSoup(html, "lxml")
 
 

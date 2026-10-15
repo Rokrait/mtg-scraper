@@ -3,6 +3,9 @@ from bs4 import BeautifulSoup
 from mtg.deck.scrapers.cardmarket_wants import (
     CardmarketWantsScraper,
     WantedEntry,
+    WantsList,
+    decklist_text,
+    parse_wants_lists,
     parse_wants_table,
 )
 
@@ -44,6 +47,58 @@ def test_falls_back_to_amount_in_name_cell():
 
 def test_returns_empty_without_the_table():
     assert parse_wants_table(BeautifulSoup("<div>login</div>", "lxml")) == []
+
+
+OVERVIEW_HTML = """
+<div class="row">
+  <div class="article-teaser-portrait">
+    <div class="card-body">
+      <h3 class="card-title">new</h3>
+      <a href="/en/Magic/Wants/25798845" class="card-link-img-top"><img src="x.jpg"></a>
+      <h4 class="card-subtitle py-3">75&nbsp;Wants (170&nbsp;Cards)</h4>
+      <a href="/en/Magic/Wants/25798845" role="button">View / Edit List</a>
+      <a href="/en/Magic/Wants/ShoppingWizard?idWantsList=25798845" role="button">Shopping Wizard</a>
+    </div>
+  </div>
+  <div class="article-teaser-portrait">
+    <div class="card-body">
+      <h3 class="card-title">ebay</h3>
+      <a href="/en/Magic/Wants/25596442" class="card-link-img-top"><img src="y.jpg"></a>
+      <h4 class="card-subtitle py-3">27&nbsp;Wants (75&nbsp;Cards)</h4>
+    </div>
+  </div>
+</div>
+"""
+
+
+def test_parses_wants_lists_from_overview():
+    lists = parse_wants_lists(
+        BeautifulSoup(OVERVIEW_HTML, "lxml"), "https://www.cardmarket.com/en/Magic/Wants")
+    assert lists == [
+        WantsList("new", "25798845",
+                  "https://www.cardmarket.com/en/Magic/Wants/25798845", 75, 170),
+        WantsList("ebay", "25596442",
+                  "https://www.cardmarket.com/en/Magic/Wants/25596442", 27, 75),
+    ]
+
+
+def test_parses_wants_table_from_section():
+    html = "<section id='WantsListTable'><table><tbody>" \
+           "<tr><td class='amount' data-amount='2'>2</td>" \
+           "<td class='name'><a href='/en/Magic/Cards/Adarkar-Wastes'>Adarkar Wastes</a></td>" \
+           "</tr></tbody></table></section>"
+    entries = parse_wants_table(BeautifulSoup(html, "lxml"))
+    assert entries == [WantedEntry("Adarkar Wastes", 2, None)]
+
+
+def test_decklist_text_is_sorted_and_space_separated():
+    entries = [
+        WantedEntry("Veil of Summer", 4),
+        WantedEntry("Blossoming Defense", 4),
+        WantedEntry("Dryad Arbor", 1),
+    ]
+    assert decklist_text(entries) == (
+        "4 Blossoming Defense\n1 Dryad Arbor\n4 Veil of Summer\n")
 
 
 def test_wants_url_adds_filters_and_page():

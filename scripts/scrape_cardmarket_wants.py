@@ -1,21 +1,24 @@
 #!/usr/bin/env python3
-"""Export your Cardmarket wants list as a wants file for the seller search.
+"""Export your Cardmarket wants lists as decklists.
 
-Examples from the repository root::
+Each saved wants list is written to ``export/<list>.txt`` as a decklist
+(``qty name`` per line, sorted), overwriting the previous file.  Examples from
+the repository root::
 
+    # scrape every saved list; one decklist per list under export/
     PYTHONPATH=. .venv/bin/python scripts/scrape_cardmarket_wants.py \
-        --launch-chrome \
-        --output var/output/cardmarket_wants.txt
+        --launch-chrome --output var/output/cardmarket_wants.json
 
-    # only wants whose name contains "new"
+    # only the lists named "new" and "next", into another directory
     PYTHONPATH=. .venv/bin/python scripts/scrape_cardmarket_wants.py \
-        --name new --launch-chrome \
-        --output var/output/cardmarket_wants_new.txt
+        --list new --list next --launch-chrome \
+        --export-dir export --output var/output/cardmarket_wants.json
 
-The wants page needs a login, so run with a Chrome profile that is logged in to
-Cardmarket (copy your real profile once with --copy-chrome-profile).  If the
-browser opens on the login page, log in there and the scraper reads the list
-once it appears.
+The wants pages need a login, so run with a Chrome profile that is logged in to
+Cardmarket (copy your real profile once with --copy-chrome-profile).  The
+scraper logs itself in by submitting the login form that Chrome's password
+manager has already filled from the saved credentials; if nothing is saved it
+opens the window and waits for you to log in.
 """
 
 from __future__ import annotations
@@ -23,6 +26,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import re
 from pathlib import Path
 
 from mtg.deck.scrapers.cardmarket_base import (
@@ -41,6 +45,9 @@ _log = logging.getLogger(__name__)
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", default=WANTS_URL, help="wants page URL (default: %(default)s)")
+    parser.add_argument(
+        "--list", action="append", default=[], dest="lists", metavar="NAME",
+        help="scrape only the named wants list(s); repeatable (default: every list)")
     parser.add_argument("--name", help="only wants whose name matches this text (adds name=…)")
     parser.add_argument(
         "--filter", action="append", default=[], metavar="KEY=VALUE",
@@ -49,6 +56,13 @@ def _build_parser() -> argparse.ArgumentParser:
         "--output", type=Path, default=Path("var/output/cardmarket_wants.txt"),
         help="output path; .json writes the full report, anything else writes qty<TAB>name "
              "(default: %(default)s)")
+    parser.add_argument(
+        "--export-dir", type=Path, default=Path("export"),
+        help="write one decklist (qty name, sorted) per wants list into this directory, "
+             "overwriting existing files (default: %(default)s)")
+    parser.add_argument(
+        "--no-export", action="store_true",
+        help="do not write the per-list decklist files")
     parser.add_argument(
         "--max-pages", type=int, default=0,
         help="read only the first N pages; 0 means all (default: %(default)s)")
@@ -130,6 +144,7 @@ def main(argv: list[str] | None = None) -> int:
     scraper = CardmarketWantsScraper(
         args.url,
         filters=filters,
+        list_names=args.lists,
         delay=args.delay,
         max_pages=args.max_pages,
         dump_dir=args.dump_html,
@@ -156,9 +171,21 @@ def main(argv: list[str] | None = None) -> int:
     else:
         args.output.write_text(report["text"], encoding="utf-8")
 
+    if not args.no_export:
+        args.export_dir.mkdir(parents=True, exist_ok=True)
+        for wants_list in report["lists"]:
+            slug = re.sub(r"[^a-zA-Z0-9]+", "-", wants_list["name"]).strip("-") or "list"
+            path = args.export_dir / f"{slug}.txt"
+            path.write_text(wants_list["decklist"], encoding="utf-8")
+            _log.info("Wrote list %r to %s", wants_list["name"], path)
+
+    for wants_list in report["lists"]:
+        _log.info(
+            "List %r: %d wants (%d cards)",
+            wants_list["name"], wants_list["count"], wants_list["total_cards"])
     _log.info(
-        "Wrote %d wants (%d cards) to %s",
-        report["count"], report["total_cards"], args.output)
+        "Wrote %d lists, %d wants (%d cards) to %s",
+        len(report["lists"]), report["count"], report["total_cards"], args.output)
     return 0
 
 
