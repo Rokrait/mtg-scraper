@@ -88,7 +88,10 @@ Run each with `--help` for the full option list.
 | `scrape_mtgdecks.py` | Scrape MTGDecks.net decks (`--formats`, `--limit`, `--tournaments`, `--max-decks`, `--max-age-days`, `--force`, `--only-suspicious`, `--list-suspicious`, `--inspect-url`, `--urls-file`, `--deck`, `--login`, `--check-auth`, `--copy-profile`, `--reset-profile`, `--delay`, `--headless`, `--sqlite`). |
 | `scrape_cardmarket_precons.py` | Scrape Cardmarket preconstructed availability (`--catalog-html`, `--catalog-url`, `--output`, `--browser`, `--launch-chrome`, `--chrome-cdp-url`, `--chrome-executable`, `--browser-profile`, `--headless`, `--browser-wait`, `--challenge-wait`, `--delay`, `--per-site`, `--max-expansions`, `--max-pages`, `--expansions`, `--discover-only`, `--fresh`). |
 | `scrape_cardmarket_user_offers.py` | Search a Cardmarket seller's Singles offers for a wants list (`--user-url`/`--user`, `--wants-file`/`--wants`/`--card`, `--filter`, `--output`, `--max-pages`, `--delay`, `--dump-html`, plus the same browser/Cloudflare flags as the precon scraper). |
-| `scrape_cardmarket_wants.py` | Export your logged-in Cardmarket wants list (optionally filtered with `--name`) as a `qty<TAB>name` wants file (`--url`, `--name`, `--filter`, `--output`, `--max-pages`, `--delay`, plus the browser/Cloudflare/profile flags). |
+| `scrape_cardmarket_wants.py` | Export your logged-in Cardmarket wants **lists** (`--list NAME` to pick lists, default all) as `export/<list>.txt` decklists (`--url`, `--name`, `--filter`, `--output`, `--export-dir`, `--no-export`, `--max-pages`, `--delay`, plus the browser/Cloudflare/profile flags). |
+| `scrape_cardmarket_offers.py` | Shopping-Wizard data collection: for each wanted card, find every expansion and store each offer (seller, country, reputation, condition, language, copies, price) in a SQLite DB (`--wants-file`/`--card`, `--db`, `--filter`, `--per-site`, `--max-cards`, `--max-expansions`, `--refresh`, `--reset`, `--delay` default 2s, `--report`, plus the browser/Cloudflare/profile flags). |
+| `shopping_wizard.py` | Shopping-Wizard optimisation: read the offers DB and pick the cheapest sellers for a wants list counting a flat `--shipping` (default 3 EUR) per seller (`--wants-file`, `--db`, `--shipping`, `--output`, `--top-candidates`, `--anchor-min-cards`). |
+| `market_service.py` | HTTP job service that runs the two Cardmarket scrapers for the mtg-builder `/market` tab (used by the `market-scraper` Docker container). |
 | `scrape_mtgwtf_precons.py` | Scrape preconstructed decklists from mtg.wtf (`--output`, `--set`, `--type`, `--deck-types-only`, `--limit`, `--delay`, `--timeout`, `--fresh`, `--index-only`). |
 | `scrape_mtgpics_combos.py` | Scrape the mtgpics.com combo database (`--output`, `--query`, `--delay`, `--timeout`, `--max-pages`, `--fresh`). |
 | `update_preconstructed_catalog.py` | Merge the Cardmarket availability JSON into the catalog HTML (`--availability`, `--catalog`, `--output`, `--allow-incomplete`, `--dry-run`). |
@@ -335,7 +338,8 @@ UI.
 ## Cardmarket wants list
 
 [`scripts/scrape_cardmarket_wants.py`](scripts/scrape_cardmarket_wants.py)
-exports your signed-in Cardmarket wants list as a wants file that feeds directly
+exports your signed-in Cardmarket **wants lists** (every list shown on
+<https://www.cardmarket.com/en/Magic/Wants>) as wants files that feed directly
 into the seller-offers search above — effectively Cardmarket's Shopping Wizard,
 but limited to the sellers you choose.
 
@@ -343,29 +347,127 @@ but limited to the sellers you choose.
 # copy a logged-in Chrome profile once (quit Chrome first)
 PYTHONPATH=. .venv/bin/python scripts/scrape_cardmarket_wants.py --copy-chrome-profile
 
-# export every want…
+# scrape every saved list; writes export/<list>.txt and one report json
 PYTHONPATH=. .venv/bin/python scripts/scrape_cardmarket_wants.py \
-  --launch-chrome --output var/output/cardmarket_wants.txt
+  --launch-chrome --output var/output/cardmarket_wants.json
 
-# …or only wants whose name contains "new"
+# …or only the lists named "new" and "next"
 PYTHONPATH=. .venv/bin/python scripts/scrape_cardmarket_wants.py \
-  --name new --launch-chrome --output var/output/cardmarket_wants.txt
+  --list new --list next --launch-chrome \
+  --output var/output/cardmarket_wants.json
 
-# then search your sellers for every wanted card
+# then search your sellers for every wanted card in one list
 PYTHONPATH=. .venv/bin/python scripts/scrape_cardmarket_user_offers.py \
   --user Iranoctis --user AnotherShop \
   --filter idLanguages=1 --filter condition=5 --filter sortBy=price_asc \
-  --wants-file var/output/cardmarket_wants.txt --launch-chrome \
+  --wants-file export/new.txt --launch-chrome \
   --output var/output/cardmarket_seller_search.json
 ```
 
-The wants page (`https://www.cardmarket.com/en/Magic/Wants`) needs a login. Use
-a Chrome profile that is logged in (copy your real one with
-`--copy-chrome-profile`); if the browser opens on the login page, log in there
-and the scraper reads the table once it appears. `--name` adds a `name=` filter;
-pass a full filtered URL with `--url` if the site uses a different parameter.
-The output is one `<qty>TAB<name>` line per want; use `--output …json` for the
-full report (count, total cards, expansions).
+The wants pages need a login. Use a Chrome profile that has your saved Cardmarket
+password (copy your real one with `--copy-chrome-profile`): the scraper submits
+the login form itself, because Chrome's password manager has already filled the
+username/password fields. If nothing was saved, it opens the window and waits for
+a manual login instead. It then discovers every list on the wants overview and
+scrapes each list page (`/Magic/Wants/<id>`). `--list NAME` restricts the run to
+the named list(s); `--name` adds a legacy `name=` filter; pass a single list URL
+with `--url` to scrape just that list.
+
+Each list is exported to `export/<list>.txt` as a decklist (`qty name` per line,
+sorted by name, like `vision/itm/<id>/decklist.txt`); the file is rewritten on
+every run, so it is always current. `--export-dir DIR` changes the directory and
+`--no-export` skips it. `--output …json` writes the full report (per-list counts,
+total cards, expansions); a non-`.json` `--output` writes the tab-separated
+`qty<TAB>name` form that feeds `scrape_cardmarket_user_offers.py --wants-file`.
+
+## Cardmarket offers (Shopping Wizard data)
+
+[`scripts/scrape_cardmarket_offers.py`](scripts/scrape_cardmarket_offers.py) is
+the data-collection half of a Cardmarket Shopping Wizard. For every card of a
+wants file it:
+
+1. searches Cardmarket for the card and lists **all expansions** that have it
+   (Art Series products are skipped);
+2. opens each expansion's Singles page with the buyer filters
+   (`sellerCountry`, `sellerType`, `sellerReputation`, `language`,
+   `minCondition`);
+3. clicks **Show more results** until every offer is on the page and records each
+   offer — seller, seller country, seller reputation, condition, language,
+   available copies and price — in a separate SQLite DB.
+
+```bash
+# one card, into the default DB (var/output/cardmarket_offers.db)
+PYTHONPATH=. .venv/bin/python scripts/scrape_cardmarket_offers.py \
+  --card "Adarkar Wastes" --launch-chrome
+
+# every card of an exported wants list
+PYTHONPATH=. .venv/bin/python scripts/scrape_cardmarket_offers.py \
+  --wants-file export/new.txt --launch-chrome \
+  --db var/output/cardmarket_offers.db
+```
+
+Requests are spaced at least `--delay` seconds apart (default **2s**) for both
+page fetches and **Show more results** clicks, so the Cloudflare bot challenge
+rarely appears. The DB (`cards`, `products`, `offers`) is keyed by product URL,
+so a run resumes cheaply: cards already in the DB are skipped up front (and
+already-scraped products within a card are skipped too) unless you pass
+`--refresh` (and `--reset` deletes the DB first).
+`--max-cards`/`--max-expansions` cap a run for testing, `--filter KEY=VALUE`
+overrides a buyer filter, and `--report FILE.json` writes the full scrape
+report.
+
+## Shopping Wizard (seller optimisation)
+
+[`scripts/shopping_wizard.py`](scripts/shopping_wizard.py) is the optimisation
+half. Given a wants list and the offers DB, it chooses which seller to buy each
+card from so the **total** end price is minimal:
+
+```
+total = sum(card price x quantity) + shipping x (number of distinct sellers)
+```
+
+Each seller is charged a flat average shipping fee once (`--shipping`, default
+3 EUR). Because of that fixed cost, buying every card from its cheapest seller is
+usually wrong; the wizard consolidates onto sellers that stock many of the wanted
+cards. This is the fixed-charge transportation problem (NP-hard), solved with a
+greedy facility-location build (open the seller that lowers the total most, so
+big multi-card shops win) followed by add/remove/swap local search
+(`mtg/deck/market_wizard.py`). For a fixed seller set the per-card purchase is
+separable and exact — each card is taken from the cheapest offers among the
+chosen sellers, splitting across sellers/expansions when that is cheaper.
+
+```bash
+PYTHONPATH=. .venv/bin/python scripts/shopping_wizard.py \
+  --wants-file export/new.txt --db var/output/cardmarket_offers.db \
+  --shipping 3 --output var/output/shopping_plan.json
+```
+
+It prints the buy plan grouped by seller (with per-card prices and each seller's
+goods + shipping) and the goods/shipping/grand totals; `--output` also writes the
+plan as JSON. On the sample `export/new.txt` (75 cards, 170 copies) it goes from
+`549.92 EUR` for the naive cheapest-per-card split (140 sellers) to
+`~235 EUR` over 17 sellers.
+
+## Market service (for mtg-builder's /market tab)
+
+[`scripts/market_service.py`](scripts/market_service.py) is a small HTTP wrapper
+around the two Cardmarket scrapers. The mtg-builder backend proxies
+`/api/market/*` to it so the whole stack can run in Docker (`docker compose up`):
+the `market-scraper` container has Python + the scraper dependencies, and
+attaches to a Chrome started on the host with remote debugging, because a
+container cannot open the host's browser.
+
+```bash
+# run it directly (host), against a local Chrome on :9222
+MARKET_CDP_URL=http://127.0.0.1:9222 \
+  PYTHONPATH=. .venv/bin/python scripts/market_service.py --port 9099
+```
+
+Endpoints: `GET /health`, `GET /status`, `GET/POST /jobs`,
+`GET /jobs/<id>`, `POST /jobs/<id>/cancel`, `POST /chrome-profile`. On the host
+Docker side, start Chrome with
+`--remote-debugging-address=0.0.0.0 --remote-debugging-port=9222` and log in to
+Cardmarket once. See `Dockerfile` and `../mtg-builder/docker-compose.yml`.
 
 ## eBay MTG auctions
 

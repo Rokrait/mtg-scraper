@@ -36,7 +36,13 @@ DECKS_DIR = OUTPUT_DIR / "decks"
 AVOIDED_DIR = OUTPUT_DIR / "avoided"
 LOG_DIR = VAR_DIR / "logs" if (VAR_DIR / "logs").exists() else Path(os.getcwd())
 README = Path(os.getcwd()) / "README.md"
-SECRETS = json.loads(Path("secrets.json").read_text(encoding="utf-8"))
+# Optional: only a few scrapers need API credentials, so a missing secrets.json
+# (for example inside the Docker market-scraper image) must not break importing
+# the package.
+try:
+    SECRETS = json.loads(Path("secrets.json").read_text(encoding="utf-8"))
+except (OSError, ValueError):
+    SECRETS = {}
 LOG_SIZE = 1024*1024*20  # 20MB
 
 
