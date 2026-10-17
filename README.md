@@ -388,6 +388,30 @@ let the wizard pick the cheapest sellers, put the plan into the Cardmarket cart,
 check it in Chrome and buy (or empty the cart). Nothing is ever bought by the
 scripts.
 
+**Shortcuts** (`just` recipes calling the `Makefile` targets; run them in
+`mtg-scraper/`, a list is a wants file or a links file — detected from its
+content):
+
+```bash
+just add export/new2.txt     # update prices + plan + put it into the cart
+just scrape export/new2.txt  # only scrape (a new list reads every printing)
+just refresh export/new2.txt # only update prices (data older than 1 h)
+just plan export/new2.txt    # only plan → var/output/plans/new2.json
+just cart export/new2.txt    # only put that plan into the cart
+just cart-status             # which lists are in the cart
+just empty-cart              # empty the cart
+just cart-bought             # after buying: forget the cart contents
+just chrome                  # start the scraper Chrome
+```
+
+`make add LIST=export/new2.txt` etc. work the same; extra script options go
+after the list (`just plan export/new2.txt --shipping 4`). Every list put into
+the cart is recorded in `var/output/cart/`, and `plan` automatically prices a
+list **on top of** those (sellers already in the cart ship for free; the total
+is the extra cost). `empty-cart` and `cart-bought` clear that record — run one
+of them after emptying or buying the cart in the browser, or plans keep
+assuming the old cart. The commands below are what the recipes run.
+
 **0. Chrome.** Every step drives one debug Chrome with its own profile
 (`var/cardmarket-chrome-profile`, port 9222) — not your normal Chrome. Start it
 and log in to Cardmarket once (the login is kept in that profile):

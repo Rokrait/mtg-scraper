@@ -201,7 +201,7 @@ def main(argv: list[str] | None = None) -> int:
     if not wants and not links:
         raise SystemExit("error: pass --wants-file, --links-file and/or --card")
 
-    use_browser = args.browser or args.launch_chrome
+    use_browser = args.browser or args.launch_chrome or bool(args.chrome_cdp_url)
     if not use_browser:
         _log.warning(
             "No --browser/--launch-chrome given: offer pages need a logged-in browser and "

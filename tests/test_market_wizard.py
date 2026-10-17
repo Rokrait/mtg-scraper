@@ -329,3 +329,15 @@ def test_on_top_of_cart_sellers_ship_free_until_the_limit(tmp_path):
     # 7.50 from the seller already in the cart beats 7.00 + 3.00 shipping
     assert [order["seller"] for order in plan["sellers"]] == ["incart"]
     assert plan["grand_total_eur"] == 7.5
+
+
+def test_seller_near_the_limit_is_left_out_when_tracked_would_cost_more():
+    # "full" is in the cart with 24.94 EUR: anything more makes it a 12.44 EUR
+    # tracked parcel; a 19.00 copy elsewhere (2.55 letter) is far cheaper
+    offers = {"gsz": [OfferView("full", 20.79, 1), OfferView("fr", 19.0, 1)],
+              "veil": [OfferView("full", 0.10, 1), OfferView("de", 0.15, 1)]}
+    rates = {"full": ShippingRate(0.0, tracked=12.44, tracked_from=0.06),
+             "fr": ShippingRate(2.55, tracked=8.15), "de": ShippingRate(1.4, tracked=3.95)}
+    plan = ShoppingWizard({"gsz": 1, "veil": 1}, offers, {}, seller_shipping=rates).solve()
+    assert sorted(order.seller for order in plan.sellers) == ["de", "fr"]
+    assert round(plan.grand_total, 2) == round(19.0 + 2.55 + 0.15 + 1.4, 2)

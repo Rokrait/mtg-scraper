@@ -7,6 +7,7 @@
 /input
 /output
 /var
+/export
 /archive
 *secrets.json
 *service_account.json

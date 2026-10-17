@@ -437,13 +437,15 @@ class ShoppingWizard:
                 costs[card] = self._card_cost(card, sellers)
         return sellers
 
-    def _local_search(self, sellers: set[str]) -> tuple[set[str], float]:
+    def _local_search(
+            self, sellers: set[str], banned: set[str] = frozenset()) -> tuple[set[str], float]:
         """Best-improvement remove / add / swap of single sellers until none helps.
 
         Moves are priced from short per-card lists of the cheapest chosen offers
         instead of re-pricing whole plans.  A swap (drop ``u``, open ``s``) where
         ``s`` stocks none of ``u``'s cards is just the two single moves added up,
         so only sellers sharing a card with ``u`` need pricing one by one.
+        ``banned`` sellers are never opened.
         """
         sellers = set(sellers)
         while True:
@@ -469,7 +471,7 @@ class ShoppingWizard:
             opened: dict[str, dict[str, float]] = {}
             add_delta: dict[str, float] = {}
             for seller in self._sellers:
-                if seller in sellers:
+                if seller in sellers or seller in banned:
                     continue
                 after = {card: self._fill(card, chosen[card] + self._stock[card][seller])
                          for card in self._cards_of[seller]}
@@ -488,7 +490,8 @@ class ShoppingWizard:
             for used in sellers:
                 drop_after = dropped[used]
                 rest = remaining[used]
-                sharing = {seller for card in rest for seller in self._stock[card]} - sellers
+                sharing = ({seller for card in rest for seller in self._stock[card]}
+                           - sellers - banned)
                 # independent swap: the cheapest add among non-sharing sellers
                 for seller in by_add:
                     delta = remove_delta[used] + add_delta[seller]
@@ -521,7 +524,8 @@ class ShoppingWizard:
 
         Each round drops a few random sellers from the best plan, rebuilds it
         greedily without them and re-runs the local search; a result whose
-        exact price (tracked shipping included) is lower becomes the new best.  This escapes local optima that no single
+        exact price (tracked shipping included) is lower becomes the new best.
+        Finally every seller that ships tracked is tried out of the plan.  This escapes local optima that no single
         add/remove/swap can leave.  The RNG is seeded, so runs are repeatable.
         """
         rng = random.Random(self.seed)
@@ -540,7 +544,31 @@ class ShoppingWizard:
                 best, best_total, stale = sellers, total, 0
                 _log.debug("Wizard perturbation: %.2f EUR with %d seller(s)",
                            best_total, len(best))
-        return best
+        return self._drop_tracked(best, best_total)
+
+    def _drop_tracked(self, best: set[str], best_total: float) -> set[str]:
+        """Try the plan without each seller whose order ends up tracked.
+
+        The local search prices letters only, so a seller that is cheap per
+        card but tips over the untracked limit (e.g. one already near it in a
+        filled cart) can stay in the plan; re-plan without it, banned, and
+        keep whichever is cheaper.
+        """
+        tried: set[str] = set()
+        while True:
+            tracked = [order.seller for order in self._build_plan(best).sellers
+                       if order.tracked and order.seller not in tried]
+            if not tracked:
+                return best
+            seller = tracked[0]
+            tried.add(seller)
+            banned = {seller}
+            sellers, _ = self._local_search(
+                self._greedy_add(best - banned, banned=banned), banned=banned)
+            total = self._exact_total(sellers)
+            if total < best_total - 1e-9:
+                _log.debug("Wizard without %s: %.2f EUR", seller, total)
+                best, best_total = sellers, total
 
     def solve(self) -> Plan:
         sellers = self._search()
