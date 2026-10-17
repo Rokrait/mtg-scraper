@@ -19,6 +19,25 @@ Examples from the repository root::
         --wants-file export/new.txt --launch-chrome \
         --db var/output/cardmarket_offers.db
 
+    # exact printings: one Cardmarket link per line, a repeated link = 1 more copy
+    PYTHONPATH=. .venv/bin/python scripts/scrape_cardmarket_offers.py \
+        --links-file export/auction.txt --launch-chrome
+
+A rescrape only re-reads each card's ``--top-expansions`` cheapest printings
+(default 5, by the last scrape's cheapest English offer) plus new printings and
+the products of any ``--keep-plan`` file: an expensive printing does not become
+the cheapest within hours, and skipping it saves ~40% of the pages.  The first
+scrape of a card always reads every printing; ``--top-expansions 0`` does too.
+
+A links file needs no search: each ``/Products/Singles/<expansion>/<card>``
+link is opened directly with the buyer filters.  A ``/Cards/<card>`` link
+(any printing) is searched like a ``--wants-file`` name.
+
+Each scrape adds a timestamped snapshot of a product's offers; older
+snapshots are kept for price history.  Products scraped within
+``--max-age-hours`` (default 12) are skipped, so a run started the next day
+re-scrapes everything while an interrupted run resumes.
+
 The pages need a login; run with a copied, logged-in Chrome profile
 (``--copy-chrome-profile`` from any Cardmarket script) just like the other
 Cardmarket scrapers.
@@ -30,6 +49,7 @@ import argparse
 import json
 import logging
 import time
+from datetime import timedelta
 from pathlib import Path
 
 from mtg.deck import market_db
@@ -41,6 +61,8 @@ from mtg.deck.scrapers.cardmarket_base import (
 from mtg.deck.scrapers.cardmarket_shopping import (
     DEFAULT_OFFER_FILTERS,
     CardmarketShoppingScraper,
+    WantedLink,
+    parse_links,
 )
 from mtg.deck.scrapers.cardmarket_user_offers import WantedCard, normalize_card_name, parse_wants
 
@@ -50,6 +72,10 @@ _log = logging.getLogger(__name__)
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--wants-file", type=Path, help="wants file with 'qty name' lines")
+    parser.add_argument(
+        "--links-file", type=Path,
+        help="file with one Cardmarket card link per line (exact printings; a repeated "
+             "link means one more copy)")
     parser.add_argument(
         "--card", action="append", default=[], metavar="NAME",
         help="scrape one card by name; repeatable (alternative to --wants-file)")
@@ -70,11 +96,22 @@ def _build_parser() -> argparse.ArgumentParser:
         "--max-expansions", type=int, default=0,
         help="only the first N expansions per card; 0 means all (default: %(default)s)")
     parser.add_argument(
+        "--max-age-hours", type=float, default=12.0,
+        help="re-scrape products whose last scrape is older than this; younger ones "
+             "are skipped so an interrupted run resumes (default: %(default)s)")
+    parser.add_argument(
+        "--top-expansions", type=int, default=5,
+        help="on a rescrape, only re-read each card's N cheapest printings (plus new "
+             "ones); 0 re-reads every printing (default: %(default)s)")
+    parser.add_argument(
+        "--keep-plan", type=Path, action="append", default=[], metavar="PLAN_JSON",
+        help="always re-read the products of this wizard plan (repeatable)")
+    parser.add_argument(
         "--refresh", action="store_true",
-        help="re-scrape products already in the DB (default: skip them)")
+        help="re-scrape every product regardless of --max-age-hours")
     parser.add_argument(
         "--reset", action="store_true",
-        help="delete the DB before scraping")
+        help="delete the DB before scraping (this also deletes the price history)")
     parser.add_argument(
         "--delay", type=float, default=2.0,
         help="minimum seconds between Cardmarket requests; 2s keeps clear of the "
@@ -153,8 +190,16 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     wants = _load_wants(args)
-    if not wants:
-        raise SystemExit("error: pass --wants-file and/or --card")
+    links: list[WantedLink] = []
+    if args.links_file:
+        try:
+            links = parse_links(args.links_file.read_text(encoding="utf-8"))
+        except ValueError as error:
+            raise SystemExit(f"error: {args.links_file}: {error}") from None
+        if args.max_cards:
+            links = links[:args.max_cards]
+    if not wants and not links:
+        raise SystemExit("error: pass --wants-file, --links-file and/or --card")
 
     use_browser = args.browser or args.launch_chrome
     if not use_browser:
@@ -166,18 +211,8 @@ def main(argv: list[str] | None = None) -> int:
         args.db.unlink()
     conn = market_db.connect(args.db)
 
-    if not args.refresh:
-        have = {row[0] for row in conn.execute("SELECT normalized_name FROM cards")}
-        before = len(wants)
-        wants = [wanted for wanted in wants if normalize_card_name(wanted.name) not in have]
-        if before - len(wants):
-            _log.info(
-                "Skipping %d card(s) already in the DB (pass --refresh to re-scrape them)",
-                before - len(wants))
-    if not wants:
-        _log.info("Nothing to do — every wanted card is already in %s", args.db)
-        conn.close()
-        return 0
+    # Every scrape adds a timestamped snapshot; only stale products are re-read.
+    max_age = timedelta(hours=args.max_age_hours)
 
     scraper = CardmarketShoppingScraper(
         offer_filters=_parse_filters(args.filter),
@@ -196,33 +231,79 @@ def main(argv: list[str] | None = None) -> int:
         chrome_user_data_dir=args.chrome_user_data_dir)
 
     max_expansions = args.max_expansions
-    saved = {"products": 0, "offers": 0}
+    saved = {"products": 0, "offers": 0, "skipped_expensive": 0}
     started = time.monotonic()
 
-    def sink(product, offers) -> None:
-        # Sellers that do not ship to the buyer's country have no price on the
-        # page, so they can never be bought; drop them from the store.
+    def sink(product, offers, card_id: int | None = None) -> None:
+        # Rows without a seller or price cannot be bought; drop them.  Rows
+        # whose cart button is greyed out (no shipping to the buyer's country)
+        # are kept with buyable=0 so the seller is remembered as unbuyable.
         usable = [offer for offer in offers if offer.seller and offer.price_eur is not None]
-        card_id = market_db.upsert_card(
-            conn, product.card_name, normalize_card_name(product.card_name))
+        if card_id is None:
+            card_id = market_db.upsert_card(
+                conn, product.card_name, normalize_card_name(product.card_name))
         _, count = market_db.save_offers(
             conn, card_id=card_id, card_name=product.card_name,
             expansion=product.expansion, url=product.url, offers=usable)
         saved["products"] += 1
         saved["offers"] += count
 
+    keep_urls = {
+        item["url"] for plan_path in args.keep_plan
+        for order in json.loads(plan_path.read_text(encoding="utf-8"))["sellers"]
+        for item in order["items"]}
+    cheapest: dict[str, set[str]] = {}
+
     def product_filter(product) -> bool:
-        return args.refresh or not market_db.product_scraped(conn, product.url)
+        if not args.refresh and market_db.product_scraped(conn, product.url, max_age=max_age):
+            return False
+        if (args.top_expansions and product.url not in keep_urls
+                and market_db.product_scraped(conn, product.url)):
+            key = normalize_card_name(product.card_name)
+            if key not in cheapest:
+                cheapest[key] = set(market_db.cheapest_products(
+                    conn, key, args.top_expansions))
+            if product.url not in cheapest[key]:
+                _log.info("Skipping printing outside the %d cheapest: %s",
+                          args.top_expansions, product.url)
+                saved["skipped_expensive"] += 1
+                return False
+        return True
+
+    def on_search(wanted, products) -> None:
+        card_id = market_db.upsert_card(conn, wanted.name, normalize_card_name(wanted.name))
+        unlisted = market_db.mark_listed(conn, card_id, [product.url for product in products])
+        if unlisted:
+            _log.info("  %d stored product(s) of %r are no longer listed; ignoring them",
+                      unlisted, wanted.name)
 
     report: dict = {}
     try:
+        if links:
+            # exact printings are always wanted: only skip fresh ones
+            report["links"] = _scrape_links(
+                scraper, conn, links, sink,
+                lambda product: args.refresh or not market_db.product_scraped(
+                    conn, product.url, max_age=max_age))
+            # /Cards/ links mean any printing: search them like wanted names
+            wants = wants + report["links"].pop("any_printing")
+        if not args.refresh:
+            before = len(wants)
+            wants = [
+                wanted for wanted in wants
+                if not market_db.card_scraped(
+                    conn, normalize_card_name(wanted.name), max_age=max_age)]
+            if before - len(wants):
+                _log.info(
+                    "Skipping %d card(s) scraped in the last %g h (pass --refresh to "
+                    "re-scrape)", before - len(wants), args.max_age_hours)
         if max_expansions:
             # scrape the wanted cards but cap each card's expansions
-            report = _scrape_capped(
-                scraper, wants, max_expansions, sink, product_filter)
-        else:
-            report = scraper.scrape(
-                wants, sink=sink, product_filter=product_filter)
+            report.update(_scrape_capped(
+                scraper, wants, max_expansions, sink, product_filter))
+        elif wants:
+            report.update(scraper.scrape(
+                wants, sink=sink, product_filter=product_filter, on_search=on_search))
     finally:
         scraper.close()
 
@@ -237,10 +318,49 @@ def main(argv: list[str] | None = None) -> int:
     elapsed = time.monotonic() - started
     _log.info(
         "Done in %.0fs — saved %d product(s) / %d offer(s) this run. DB now: "
-        "%d cards, %d products, %d offers, %d sellers (%s)",
+        "%d cards, %d products, %d current offers, %d sellers, %d offer rows incl. "
+        "history (%s); %d expensive printing(s) not re-read",
         elapsed, saved["products"], saved["offers"],
-        counts["cards"], counts["products"], counts["offers"], counts["sellers"], args.db)
+        counts["cards"], counts["products"], counts["offers"], counts["sellers"],
+        counts["offer_history"], args.db, saved["skipped_expensive"])
     return 0
+
+
+def _scrape_links(scraper, conn, links, sink, product_filter) -> dict:
+    """Scrape exact product links; resolve ``/Cards/`` links to card names.
+
+    Returns ``{"products": [...], "any_printing": [WantedCard, ...]}``; the
+    caller searches the ``any_printing`` cards like ``--wants-file`` names.
+    """
+    from mtg.deck.scrapers.cardmarket_shopping import Product
+
+    products = [link for link in links if link.is_product]
+    reports: list[dict] = []
+    for index, link in enumerate(products, start=1):
+        if not product_filter(Product(link.slug_name, "", link.url)):
+            _log.info("Link %d/%d: skipping fresh product %s", index, len(products), link.url)
+            continue
+        product, offers = scraper.scrape_product_link(link.url)
+        # a product already stored under a searched card name stays with it
+        sink(product, offers, card_id=market_db.product_card(conn, product.url))
+        _log.info("Link %d/%d: %s [%s] — %d offer(s), want %d",
+                  index, len(products), product.card_name, product.expansion,
+                  len(offers), link.quantity)
+        reports.append({"url": link.url, "card": product.card_name,
+                        "expansion": product.expansion, "wanted": link.quantity,
+                        "offer_count": len(offers)})
+
+    resolved = market_db.card_link_names(conn)
+    any_printing: list[WantedCard] = []
+    for link in links:
+        if link.is_product:
+            continue
+        name = resolved[link.url][0] if link.url in resolved else scraper.card_link_name(link.url)
+        card_id = market_db.upsert_card(conn, name, normalize_card_name(name))
+        market_db.save_card_link(conn, link.url, card_id)
+        _log.info("Link %s means any printing of %r", link.url, name)
+        any_printing.append(WantedCard(name, link.quantity))
+    return {"products": reports, "any_printing": any_printing}
 
 
 def _scrape_capped(scraper, wants, max_expansions, sink, product_filter) -> dict:

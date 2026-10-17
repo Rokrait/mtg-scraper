@@ -1,4 +1,9 @@
-from mtg.deck.market_wizard import OfferView, ShoppingWizard, load_demand
+from dataclasses import replace
+
+from mtg.deck import market_db
+from mtg.deck.market_wizard import (
+    OfferView, ShippingRate, ShoppingWizard, load_demand, load_link_wants, load_offers)
+from mtg.deck.scrapers.cardmarket_shopping import SinglesOffer, parse_links
 
 
 def _best(offers, demand, shipping=3.0):
@@ -55,3 +60,272 @@ def test_load_demand_normalizes_and_sums():
     demand, names = load_demand("2 Adarkar Wastes\n1 adarkar  wastes\n# comment\n")
     assert demand == {"adarkar wastes": 3}
     assert names["adarkar wastes"] == "Adarkar Wastes"
+
+
+def test_perturbation_escapes_the_big_shop_trap():
+    # Greedy opens A first (it covers everything) and no single add, remove or
+    # swap improves on A alone (7.0); dropping A and rebuilding finds B + C.
+    offers = {
+        "c1": [OfferView("A", 1.0, 1), OfferView("B", 0.1, 1)],
+        "c2": [OfferView("A", 1.0, 1), OfferView("B", 0.1, 1)],
+        "c3": [OfferView("A", 1.0, 1), OfferView("C", 0.1, 1)],
+        "c4": [OfferView("A", 1.0, 1), OfferView("C", 0.1, 1)],
+    }
+    plan = _best(offers, {"c1": 1, "c2": 1, "c3": 1, "c4": 1}, shipping=3.0)
+    assert sorted(order.seller for order in plan.sellers) == ["B", "C"]
+    assert plan.grand_total == 6.4
+
+
+def test_swap_replaces_a_seller_in_one_move():
+    # From {A, B}: dropping B leaves c3 uncovered and adding C costs another
+    # shipping fee, but swapping B for C covers the same cards more cheaply.
+    offers = {
+        "c1": [OfferView("A", 0.5, 1)],
+        "c2": [OfferView("A", 2.0, 1), OfferView("C", 0.1, 1), OfferView("B", 0.2, 1)],
+        "c3": [OfferView("B", 0.2, 1), OfferView("C", 0.15, 1)],
+    }
+    wizard = ShoppingWizard({"c1": 1, "c2": 1, "c3": 1}, offers, {}, shipping=3.0, iterations=0)
+    sellers, total = wizard._local_search({"A", "B"})
+    assert sellers == {"A", "C"}
+    assert round(total, 2) == round(0.5 + 0.1 + 0.15 + 6.0, 2)
+
+
+def _offer(seller, price, language):
+    return SinglesOffer(
+        seller=seller, seller_country="Germany", seller_reputation="Outstanding",
+        condition="NM", condition_text="Near Mint", language=language, quantity=1,
+        price_eur=price, price_text=f"{price} EUR")
+
+
+def test_load_offers_reads_the_latest_snapshot_in_wanted_languages(tmp_path):
+    conn = market_db.connect(tmp_path / "offers.db")
+    card_id = market_db.upsert_card(conn, "Snakeskin Veil", "snakeskin veil")
+    market_db.save_offers(
+        conn, card_id=card_id, card_name="Snakeskin Veil", expansion="Mystical Archive",
+        url="https://example.test/jp", offers=[_offer("JP", 0.02, "Japanese")])
+    market_db.save_offers(
+        conn, card_id=card_id, card_name="Snakeskin Veil", expansion="Kaldheim",
+        url="https://example.test/en", offers=[_offer("EN", 0.10, "English")])
+
+    # a newer snapshot of the Kaldheim page replaces EN with EN2 as current
+    market_db.save_offers(
+        conn, card_id=card_id, card_name="Snakeskin Veil", expansion="Kaldheim",
+        url="https://example.test/en", offers=[_offer("EN2", 0.12, "English")])
+
+    english = load_offers(conn, ["snakeskin veil"])
+    assert [offer.seller for offer in english["snakeskin veil"]] == ["EN2"]
+    every = load_offers(conn, ["snakeskin veil"], languages=None)
+    assert [offer.seller for offer in every["snakeskin veil"]] == ["JP", "EN2"]
+
+
+def test_seller_shipping_rates_replace_the_flat_fee():
+    # B is cheaper per card but far away (8 EUR); A ships for 1 EUR plus 0.5 per copy.
+    offers = {
+        "c1": [OfferView("A", 1.0, 4), OfferView("B", 0.5, 4)],
+        "c2": [OfferView("A", 1.0, 4), OfferView("B", 0.5, 4)],
+    }
+    rates = {"A": ShippingRate(1.0, 0.5), "B": ShippingRate(8.0)}
+    plan = ShoppingWizard(
+        {"c1": 2, "c2": 2}, offers, {}, shipping=3.0, seller_shipping=rates).solve()
+    assert [order.seller for order in plan.sellers] == ["A"]
+    assert plan.sellers[0].shipping == 1.0 + 0.5 * 4
+    assert plan.grand_total == 4.0 + 3.0
+
+
+class _Quote:
+    def __init__(self, seller, country, articles, shipping):
+        self.seller, self.seller_country = seller, country
+        self.article_count, self.articles_value_eur = articles, articles * 0.5
+        self.shipping_eur, self.shipping_method = shipping, "Standard letter"
+
+
+def test_shipping_estimates_take_the_median_letter_price(tmp_path):
+    conn = market_db.connect(tmp_path / "offers.db")
+    market_db.save_shipping_quotes(conn, [
+        _Quote("a", "Germany", 1, 1.20), _Quote("b", "Germany", 5, 1.60),
+        _Quote("c", "Germany", 9, 2.00), _Quote("d", "Spain", 2, 2.50)])
+    estimates = market_db.shipping_estimates(conn, min_quotes=3)
+    assert set(estimates) == {"Germany"}
+    assert estimates["Germany"]["base"] == 1.6  # median letter price
+    assert estimates["Germany"]["per_article"] == 0.0
+    assert estimates["Germany"]["quotes"] == 3
+
+
+def test_connect_adds_article_id_to_an_old_db(tmp_path):
+    import sqlite3
+    path = tmp_path / "old.db"
+    old = sqlite3.connect(path)
+    old.execute("CREATE TABLE offers (id INTEGER PRIMARY KEY, product_id INTEGER, seller TEXT)")
+    old.commit()
+    old.close()
+    conn = market_db.connect(path)
+    columns = {row["name"] for row in conn.execute("PRAGMA table_info(offers)")}
+    assert "article_id" in columns
+
+
+
+def test_unlisted_products_are_ignored_by_name(tmp_path):
+    conn = market_db.connect(tmp_path / "offers.db")
+    card_id = market_db.upsert_card(conn, "Seam Rip", "seam rip")
+    for url, seller in (("https://example.test/seam", "A"), ("https://example.test/wrong", "B")):
+        market_db.save_offers(
+            conn, card_id=card_id, card_name="Seam Rip", expansion="X", url=url,
+            offers=[_offer(seller, 0.1, "English")])
+    # the latest search only lists the first page
+    assert market_db.mark_listed(conn, card_id, ["https://example.test/seam"]) == 1
+    offers = load_offers(conn, ["seam rip"])
+    assert [offer.seller for offer in offers["seam rip"]] == ["A"]
+    assert market_db.card_scraped(conn, "seam rip")
+
+
+def test_load_link_wants_keeps_exact_printings_apart(tmp_path):
+    conn = market_db.connect(tmp_path / "offers.db")
+    base = "https://www.cardmarket.com/en/Magic"
+    lci, ltr = (f"{base}/Products/Singles/Commander-The-Lost-Caverns-of-Ixalan/Path-to-Exile",
+                f"{base}/Products/Singles/Commander-The-Lord-of-the-Rings/Path-to-Exile")
+    path_id = market_db.upsert_card(conn, "Path to Exile", "path to exile")
+    market_db.save_offers(conn, card_id=path_id, card_name="Path to Exile",
+                          expansion="LCI", url=lci,
+                          offers=[replace(_offer("A", 1.0, "English"), quantity=2)])
+    market_db.save_offers(conn, card_id=path_id, card_name="Path to Exile",
+                          expansion="LTR", url=ltr, offers=[_offer("B", 2.0, "English")])
+    gauntlets = market_db.upsert_card(conn, "Gauntlets of Light", "gauntlets of light")
+    market_db.save_offers(conn, card_id=gauntlets, card_name="Gauntlets of Light",
+                          expansion="Any", url="https://example.test/g",
+                          offers=[_offer("C", 0.3, "English")])
+    market_db.save_card_link(conn, f"{base}/Cards/Gauntlets-of-Light", gauntlets)
+
+    links = parse_links(f"{lci}\n{lci}\n{ltr}\n{base}/Cards/Gauntlets-of-Light\n"
+                        f"{base}/Products/Singles/Nowhere/Unscraped\n")
+    demand, offers, names = load_link_wants(conn, links)
+    assert demand == {lci: 2, ltr: 1, "gauntlets of light": 1,
+                      f"{base}/Products/Singles/Nowhere/Unscraped": 1}
+    assert [offer.seller for offer in offers[lci]] == ["A"]
+    assert [offer.seller for offer in offers[ltr]] == ["B"]
+    assert [offer.seller for offer in offers["gauntlets of light"]] == ["C"]
+    assert names[lci] == "Path to Exile"
+    plan = ShoppingWizard(demand, offers, names).solve()
+    assert plan.uncovered == {"Unscraped": 1}
+    assert plan.goods_total == 2 * 1.0 + 2.0 + 0.3
+
+
+def test_unbuyable_sellers_are_skipped(tmp_path):
+    conn = market_db.connect(tmp_path / "offers.db")
+    card_id = market_db.upsert_card(conn, "Vengeant Earth", "vengeant earth")
+    market_db.save_offers(
+        conn, card_id=card_id, card_name="Vengeant Earth", expansion="MOM",
+        url="https://example.test/a",
+        offers=[replace(_offer("hefaistos", 0.02, "English"), buyable=False),
+                replace(_offer("HELIX", 0.10, "English"), buyable=True),
+                _offer("old", 0.05, "English")])
+    assert market_db.unbuyable_sellers(conn) == {"hefaistos"}
+    assert [o.seller for o in load_offers(conn, ["vengeant earth"])["vengeant earth"]] == [
+        "old", "HELIX"]
+    # a seller learned elsewhere to be unbuyable is dropped from older snapshots too
+    market_db.save_seller_status(conn, {"old": False})
+    assert [o.seller for o in load_offers(conn, ["vengeant earth"])["vengeant earth"]] == [
+        "HELIX"]
+
+
+def test_expensive_card_goes_where_tracked_shipping_is_cheap():
+    # 26 EUR alone forces tracked shipping: 17.73 from Denmark, 3.95 from Germany
+    offers = {"wings": [OfferView("DK", 26.0, 1), OfferView("DE", 26.5, 1)]}
+    rates = {"DK": ShippingRate(6.66, tracked=17.73), "DE": ShippingRate(1.4, tracked=3.95)}
+    plan = ShoppingWizard({"wings": 1}, offers, {}, seller_shipping=rates).solve()
+    assert [order.seller for order in plan.sellers] == ["DE"]
+    assert plan.sellers[0].tracked and plan.sellers[0].shipping == 3.95
+    assert plan.grand_total == 26.5 + 3.95
+
+
+def test_order_just_over_the_limit_moves_a_copy_to_stay_a_letter():
+    # A sells everything cheapest (24 + 2 = 26 EUR -> tracked 12.35); B, needed
+    # anyway for "c", has "b" for 0.20 more, which keeps A a 4.88 letter
+    offers = {
+        "a": [OfferView("A", 24.0, 1)],
+        "b": [OfferView("A", 2.0, 1), OfferView("B", 2.2, 1)],
+        "c": [OfferView("B", 1.0, 1)],
+    }
+    rates = {"A": ShippingRate(4.88, tracked=12.35), "B": ShippingRate(1.4, tracked=3.95)}
+    plan = ShoppingWizard({"a": 1, "b": 1, "c": 1}, offers, {}, seller_shipping=rates).solve()
+    by_seller = {order.seller: order for order in plan.sellers}
+    assert not by_seller["A"].tracked and by_seller["A"].goods_total == 24.0
+    assert round(plan.grand_total, 2) == round(24.0 + 2.2 + 1.0 + 4.88 + 1.4, 2)
+
+
+def test_shipping_estimates_use_letters_and_tracked_options(tmp_path):
+    conn = market_db.connect(tmp_path / "offers.db")
+    letter = _Quote("a", "Italy", 3, 4.88)
+    letter.shipping_options = (("Letter", 4.88), ("Tracked Parcel", 12.35))
+    parcel = _Quote("b", "Italy", 14, 12.35)
+    parcel.shipping_method, parcel.shipping_options = "Tracked Parcel", (("Tracked Parcel", 12.35),)
+    market_db.save_shipping_quotes(conn, [letter, parcel])
+    italy = market_db.shipping_estimates(conn)["Italy"]
+    assert (italy["base"], italy["per_article"], italy["tracked"], italy["quotes"]) == (
+        4.88, 0.0, 12.35, 1)
+
+
+def test_seller_shipping_quotes_find_tracked_only_sellers(tmp_path):
+    conn = market_db.connect(tmp_path / "offers.db")
+    tracked = _Quote("tape", "Austria", 13, 6.85)
+    tracked.shipping_method = "Tracked Letter"
+    big = _Quote("big", "Denmark", 3, 17.73)
+    big.shipping_method, big.articles_value_eur = "Tracked Parcel", 44.51
+    market_db.save_shipping_quotes(conn, [tracked, big, _Quote("helix", "Germany", 1, 1.25)])
+    assert market_db.seller_shipping_quotes(conn) == {"tape": 6.85}
+
+
+def test_cheapest_products_rank_printings_by_english_price(tmp_path):
+    conn = market_db.connect(tmp_path / "offers.db")
+    card_id = market_db.upsert_card(conn, "Sol Ring", "sol ring")
+    for url, price, language in (("https://e.test/a", 2.0, "English"),
+                                 ("https://e.test/b", 0.5, "English"),
+                                 ("https://e.test/c", 0.1, "Japanese"),
+                                 ("https://e.test/d", 1.0, "English")):
+        market_db.save_offers(conn, card_id=card_id, card_name="Sol Ring", expansion="X",
+                              url=url, offers=[_offer("S", price, language)])
+    assert market_db.cheapest_products(conn, "sol ring", 2) == [
+        "https://e.test/b", "https://e.test/d"]
+    assert market_db.cheapest_products(conn, "sol ring", 9)[-1] == "https://e.test/c"
+
+
+def test_tracked_surcharge_is_paid_once_per_seller():
+    # two 34 EUR copies from one Spanish seller share one tracked parcel (16 EUR)
+    # instead of two German sellers at 40 EUR + 3.95 each
+    offers = {"solitude": [OfferView("ES", 34.0, 2), OfferView("DE1", 40.0, 1),
+                           OfferView("DE2", 40.0, 1)]}
+    rates = {"ES": ShippingRate(3.6, tracked=16.0), "DE1": ShippingRate(1.4, tracked=3.95),
+             "DE2": ShippingRate(1.4, tracked=3.95)}
+    plan = ShoppingWizard({"solitude": 2}, offers, {}, seller_shipping=rates).solve()
+    assert [order.seller for order in plan.sellers] == ["ES"]
+    assert plan.grand_total == 68.0 + 16.0
+
+
+def test_unchanged_shipments_are_not_stored_twice(tmp_path):
+    conn = market_db.connect(tmp_path / "offers.db")
+    first = [_Quote("a", "Germany", 2, 1.4), _Quote("b", "Spain", 3, 3.6)]
+    assert market_db.save_shipping_quotes(conn, first, skip_unchanged=True) == 2
+    again = [_Quote("a", "Germany", 2, 1.4), _Quote("b", "Spain", 4, 3.6)]
+    assert market_db.save_shipping_quotes(conn, again, skip_unchanged=True) == 1
+
+
+def test_on_top_of_cart_sellers_ship_free_until_the_limit(tmp_path):
+    import json
+    from scripts.shopping_wizard import main
+    conn = market_db.connect(tmp_path / "offers.db")
+    card_id = market_db.upsert_card(conn, "Erode", "erode")
+    market_db.save_offers(conn, card_id=card_id, card_name="Erode", expansion="STX",
+                          url="https://e.test/erode",
+                          offers=[_offer("incart", 7.5, "English"), _offer("new", 7.0, "English")])
+    conn.close()
+    fill = tmp_path / "fill.json"
+    fill.write_text(json.dumps([{"seller": "incart", "added": 1, "price_now": 4.9,
+                                 "unit_price": 4.9, "row_article_id": 1}]))
+    wants = tmp_path / "wants.txt"
+    wants.write_text("1 Erode\n")
+    out = tmp_path / "plan.json"
+    main(["--wants-file", str(wants), "--db", str(tmp_path / "offers.db"),
+          "--on-top-of", str(fill), "--output", str(out)])
+    plan = json.loads(out.read_text())
+    # 7.50 from the seller already in the cart beats 7.00 + 3.00 shipping
+    assert [order["seller"] for order in plan["sellers"]] == ["incart"]
+    assert plan["grand_total_eur"] == 7.5

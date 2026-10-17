@@ -16,6 +16,11 @@ wanted card it:
 The offers are handed to a callback so the CLI can persist them in a separate
 SQLite DB; the shipping-aware optimisation is intentionally left to a later
 step.
+
+A wants list can also be a list of Cardmarket links (``parse_links``): a
+``/Products/Singles/<expansion>/<card>`` link is that exact printing and is
+scraped directly (no search), a ``/Cards/<card>`` link means any printing.  A
+repeated link means one more copy.
 """
 
 from __future__ import annotations
@@ -50,11 +55,18 @@ _log = logging.getLogger(__name__)
 SEARCH_URL = "https://www.cardmarket.com/en/Magic/Products/Search"
 SEARCH_RESULT_SELECTOR = "a.card[href*='/Products/Singles/']"
 OFFER_ROW_SELECTOR = "div.article-row"
+ARTICLE_ROW_ID_RE = re.compile(r"articleRow(\d+)")
 PAGE_RE = re.compile(r"\bPage\s+(\d+)\s+of\s+(\d+)\b", re.IGNORECASE)
 # Art Series products are not real playable cards: skip them.
 ART_SERIES_RE = re.compile(r"art[\s-]*series", re.IGNORECASE)
 # A Singles product page: /Magic/Products/Singles/<expansion>/<card>
 SINGLES_PRODUCT_RE = re.compile(r"/Magic/Products/Singles/([^/?#]+)/([^/?#]+)")
+# A wanted link: an exact Singles product or a card overview (any printing),
+# in any site language; the query string (filters) is ignored.
+WANTED_LINK_RE = re.compile(
+    r"^https?://(?:www\.)?cardmarket\.com/[a-z]{2}/Magic/"
+    r"(?P<path>Products/Singles/[^/?#\s]+/[^/?#\s]+|Cards/[^/?#\s]+)/?(?:[?#]\S*)?$")
+SITE_URL = "https://www.cardmarket.com/en/Magic"
 SHOW_MORE_TEXT = "show more results"
 
 # The buyer filters the Shopping Wizard should honour.  Kept ordered so the
@@ -90,6 +102,75 @@ class SinglesOffer:
     quantity: int | None
     price_text: str | None
     price_eur: float | None
+    article_id: int | None = None
+    # False when the cart button is greyed out ("the seller does not ship to
+    # your country", or a blacklist); None when the page shows no cart action.
+    buyable: bool | None = None
+
+
+@dataclass(frozen=True)
+class WantedLink:
+    """A wanted Cardmarket link (canonical ``/en/`` URL, no query) and copies."""
+
+    url: str
+    quantity: int
+
+    @property
+    def is_product(self) -> bool:
+        """``True`` for an exact printing, ``False`` for a ``/Cards/`` link."""
+        return "/Products/Singles/" in self.url
+
+    @property
+    def slug_name(self) -> str:
+        """Best-effort card name from the URL, for messages before a scrape."""
+        return self.url.rstrip("/").rsplit("/", 1)[-1].replace("-", " ")
+
+
+def canonical_link(url: str) -> str | None:
+    """``https://www.cardmarket.com/en/Magic/...`` without query, or ``None``."""
+    match = WANTED_LINK_RE.match(url.strip())
+    return f"{SITE_URL}/{match.group('path')}" if match else None
+
+
+def parse_links(text: str) -> list[WantedLink]:
+    """Parse one Cardmarket link per line; a repeated link is one more copy.
+
+    ``2 <url>`` / ``2x <url>`` also set the copies.  Blank lines and lines
+    starting with ``#`` are ignored; other lines raise ``ValueError``.  The
+    order of first appearance is kept.
+    """
+    quantities: dict[str, int] = {}
+    for number, raw_line in enumerate(text.splitlines(), start=1):
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        quantity = 1
+        match = re.match(r"^(\d+)\s*x?\s+(\S+)$", line, re.IGNORECASE)
+        if match:
+            quantity, line = int(match.group(1)), match.group(2)
+        url = canonical_link(line)
+        if url is None:
+            raise ValueError(f"line {number}: not a Cardmarket card link: {raw_line!r}")
+        quantities[url] = quantities.get(url, 0) + quantity
+    return [WantedLink(url, quantity) for url, quantity in quantities.items()]
+
+
+def parse_product_header(soup: BeautifulSoup) -> tuple[str | None, str | None]:
+    """``(card name, expansion)`` from a product page's ``<h1>``.
+
+    The heading reads ``Card Name<span> Expansion - Singles</span>``; a card
+    overview page (``/Cards/``) has no expansion.
+    """
+    heading = soup.select_one("h1")
+    if heading is None:
+        return None, None
+    span = heading.find("span")
+    expansion = None
+    if span is not None:
+        expansion = re.sub(r"\s*-\s*Singles$", "", clean_text(span.get_text(" ", strip=True)))
+    name = clean_text(" ".join(
+        str(part) for part in heading.find_all(string=True, recursive=False)))
+    return name or None, expansion or None
 
 
 def search_name(card_name: str) -> str:
@@ -103,6 +184,20 @@ def search_name(card_name: str) -> str:
         if separator in card_name:
             return card_name.split(separator, 1)[0].strip()
     return card_name
+
+
+def product_card_name(title: str) -> str:
+    """The card a product title is for: front face, no version suffix.
+
+    ``"Pantlaza, Sun-Favored (V.1)"`` -> ``"Pantlaza, Sun-Favored"`` and
+    ``"Lone Rider // It That Rides as One"`` -> ``"Lone Rider"``.
+    """
+    name = title.split(" // ", 1)[0]
+    while True:
+        stripped = re.sub(r"\s*\([^()]*\)\s*$", "", name)
+        if stripped == name:
+            return name.strip()
+        name = stripped
 
 
 def parse_expansions(
@@ -121,9 +216,9 @@ def parse_expansions(
         name = clean_text(title.get_text(" ", strip=True))
         if ART_SERIES_RE.search(name) or ART_SERIES_RE.search(href):
             continue
-        # The search is fuzzy ("Lone Rider" also returns "Lonesome Unicorn"),
+        # The search is fuzzy ("Solitude" also returns "Tempered in Solitude"),
         # so keep only the products whose name actually contains the wanted one.
-        if wanted and wanted not in normalize_card_name(name):
+        if wanted and normalize_card_name(product_card_name(name)) != wanted:
             continue
         symbol = title.select_one(".expansion-symbol")
         expansion = ""
@@ -159,6 +254,24 @@ def _seller_country(row) -> str | None:
     if tag is None:
         return None
     return clean_text((tag.get("aria-label") or "").split(":", 1)[-1]) or None
+
+
+def _article_id(row) -> int | None:
+    """Cardmarket's article id from the row id, e.g. ``articleRow2179795619``."""
+    match = ARTICLE_ROW_ID_RE.fullmatch(row.get("id") or "")
+    return int(match.group(1)) if match else None
+
+
+def offer_buyable(row) -> bool | None:
+    """Whether the logged-in buyer can put the row's article into the cart."""
+    actions = row.select_one(".col-offer .actions-container")
+    if actions is None:
+        return None
+    if actions.select_one("form button[type=submit]") is not None:
+        return True
+    if actions.select_one("a.btn-grey, [aria-label^='You cannot buy']") is not None:
+        return False
+    return None
 
 
 def parse_singles_offers(soup: BeautifulSoup) -> list[SinglesOffer]:
@@ -197,7 +310,9 @@ def parse_singles_offers(soup: BeautifulSoup) -> list[SinglesOffer]:
             language=language,
             quantity=quantity,
             price_text=price_text,
-            price_eur=parse_price(price_text)))
+            price_eur=parse_price(price_text),
+            article_id=_article_id(row),
+            buyable=offer_buyable(row)))
     return offers
 
 
@@ -387,9 +502,9 @@ class CardmarketShoppingScraper(CardmarketFetcher):
             clicks += 1
         return clicks
 
-    def scrape_offers(self, product: Product) -> list[SinglesOffer]:
-        """Fetch one product page (all offers) and parse the offer rows."""
-        url = self.offers_url(product.url)
+    def _offers_page(self, product_url: str) -> BeautifulSoup:
+        """Fetch a product page with the buyer filters and every offer shown."""
+        url = self.offers_url(product_url)
         soup = self.fetch(url)
         self._dump(url, soup)
         if self.use_browser and self._browser_page is not None:
@@ -397,7 +512,29 @@ class CardmarketShoppingScraper(CardmarketFetcher):
             if clicks:
                 _log.debug("Expanded %s with %d 'Show more results' click(s)", url, clicks)
                 soup = BeautifulSoup(self._browser_content(), "lxml")
-        return parse_singles_offers(soup)
+        return soup
+
+    def scrape_offers(self, product: Product) -> list[SinglesOffer]:
+        """Fetch one product page (all offers) and parse the offer rows."""
+        return parse_singles_offers(self._offers_page(product.url))
+
+    def scrape_product_link(self, url: str) -> tuple[Product, list[SinglesOffer]]:
+        """Scrape an exact product link; card and expansion come from the page."""
+        soup = self._offers_page(url)
+        name, expansion = parse_product_header(soup)
+        slug = SINGLES_PRODUCT_RE.search(url)
+        product = Product(
+            card_name=name or WantedLink(url, 1).slug_name,
+            expansion=expansion or (slug.group(1).replace("-", " ") if slug else ""),
+            url=url)
+        return product, parse_singles_offers(soup)
+
+    def card_link_name(self, url: str) -> str:
+        """The card name of a ``/Cards/`` overview link (falls back to the slug)."""
+        soup = self.fetch(url)
+        self._dump(url, soup)
+        name, _ = parse_product_header(soup)
+        return name or WantedLink(url, 1).slug_name
 
     def scrape(
             self,
@@ -405,11 +542,14 @@ class CardmarketShoppingScraper(CardmarketFetcher):
             *,
             sink: Callable[[Product, list[SinglesOffer]], None] | None = None,
             product_filter: Callable[[Product], bool] | None = None,
+            on_search: Callable[[WantedCard, list[Product]], None] | None = None,
             close: bool = False) -> dict:
         """Scrape every wanted card and hand each product's offers to ``sink``.
 
         ``product_filter`` is consulted before fetching a product page; when it
         returns ``False`` that page is skipped (used to resume a partial run).
+        ``on_search`` receives each card's search result before its pages are
+        fetched (used to forget products the search no longer lists).
         """
         wanted_list = list(wants)
         try:
@@ -419,6 +559,8 @@ class CardmarketShoppingScraper(CardmarketFetcher):
                 _log.info(
                     "Card %r (%d/%d): %d expansion(s)",
                     wanted.name, index, len(wanted_list), len(products))
+                if on_search is not None:
+                    on_search(wanted, products)
                 expansion_reports: list[dict] = []
                 for product in products:
                     if product_filter is not None and not product_filter(product):
@@ -459,6 +601,11 @@ class CardmarketShoppingScraper(CardmarketFetcher):
 __all__ = [
     "DEFAULT_OFFER_FILTERS",
     "SEARCH_URL",
+    "WantedLink",
+    "canonical_link",
+    "offer_buyable",
+    "parse_links",
+    "parse_product_header",
     "Product",
     "SinglesOffer",
     "CardmarketShoppingScraper",

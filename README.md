@@ -89,8 +89,9 @@ Run each with `--help` for the full option list.
 | `scrape_cardmarket_precons.py` | Scrape Cardmarket preconstructed availability (`--catalog-html`, `--catalog-url`, `--output`, `--browser`, `--launch-chrome`, `--chrome-cdp-url`, `--chrome-executable`, `--browser-profile`, `--headless`, `--browser-wait`, `--challenge-wait`, `--delay`, `--per-site`, `--max-expansions`, `--max-pages`, `--expansions`, `--discover-only`, `--fresh`). |
 | `scrape_cardmarket_user_offers.py` | Search a Cardmarket seller's Singles offers for a wants list (`--user-url`/`--user`, `--wants-file`/`--wants`/`--card`, `--filter`, `--output`, `--max-pages`, `--delay`, `--dump-html`, plus the same browser/Cloudflare flags as the precon scraper). |
 | `scrape_cardmarket_wants.py` | Export your logged-in Cardmarket wants **lists** (`--list NAME` to pick lists, default all) as `export/<list>.txt` decklists (`--url`, `--name`, `--filter`, `--output`, `--export-dir`, `--no-export`, `--max-pages`, `--delay`, plus the browser/Cloudflare/profile flags). |
-| `scrape_cardmarket_offers.py` | Shopping-Wizard data collection: for each wanted card, find every expansion and store each offer (seller, country, reputation, condition, language, copies, price) in a SQLite DB (`--wants-file`/`--card`, `--db`, `--filter`, `--per-site`, `--max-cards`, `--max-expansions`, `--refresh`, `--reset`, `--delay` default 2s, `--report`, plus the browser/Cloudflare/profile flags). |
-| `shopping_wizard.py` | Shopping-Wizard optimisation: read the offers DB and pick the cheapest sellers for a wants list counting a flat `--shipping` (default 3 EUR) per seller (`--wants-file`, `--db`, `--shipping`, `--output`, `--top-candidates`, `--anchor-min-cards`). |
+| `scrape_cardmarket_offers.py` | Shopping-Wizard data collection: for each wanted card, find every expansion and store each offer (seller, country, reputation, condition, language, copies, price) in a SQLite DB (`--wants-file`/`--card`, or `--links-file` with exact Cardmarket product links, `--db`, `--filter`, `--per-site`, `--max-cards`, `--max-expansions`, `--max-age-hours`, `--top-expansions` (default 5), `--keep-plan`, `--refresh`, `--reset`, `--delay` default 2s, `--report`, plus the browser/Cloudflare/profile flags). |
+| `shopping_wizard.py` | Shopping-Wizard optimisation: read the offers DB and pick the cheapest sellers for a wants list counting a flat `--shipping` (default 3 EUR) per seller (`--wants-file` or `--links-file`, `--on-top-of` a filled cart, `--shipping-from-db`, `--tracked-from`, `--tracked-shipping`, `--db`, `--shipping`, `--output`, `--languages` (default English), `--iterations`, `--patience`, `--seed`). |
+| `cardmarket_cart.py` | Put a wizard plan into the Cardmarket cart of the logged-in Chrome, read the real shipping per seller into `shipping_quotes` and optionally empty the cart again (`--plan`, `--dry-run`, `--quotes-only`, `--empty-after`, `--empty-cart`, `--no-substitute`, `--max-substitute-extra`, `--new-seller-cost`, `--allow-nonempty-cart`, `--max-price-increase`, `--source`); never checks out. |
 | `market_service.py` | HTTP job service that runs the two Cardmarket scrapers for the mtg-builder `/market` tab (used by the `market-scraper` Docker container). |
 | `scrape_mtgwtf_precons.py` | Scrape preconstructed decklists from mtg.wtf (`--output`, `--set`, `--type`, `--deck-types-only`, `--limit`, `--delay`, `--timeout`, `--fresh`, `--index-only`). |
 | `scrape_mtgpics_combos.py` | Scrape the mtgpics.com combo database (`--output`, `--query`, `--delay`, `--timeout`, `--max-pages`, `--fresh`). |
@@ -380,6 +381,87 @@ every run, so it is always current. `--export-dir DIR` changes the directory and
 total cards, expansions); a non-`.json` `--output` writes the tab-separated
 `qty<TAB>name` form that feeds `scrape_cardmarket_user_offers.py --wants-file`.
 
+## Cardmarket buying workflow (list → cart)
+
+The short version of the next three sections: scrape the market for a list,
+let the wizard pick the cheapest sellers, put the plan into the Cardmarket cart,
+check it in Chrome and buy (or empty the cart). Nothing is ever bought by the
+scripts.
+
+**0. Chrome.** Every step drives one debug Chrome with its own profile
+(`var/cardmarket-chrome-profile`, port 9222) — not your normal Chrome. Start it
+and log in to Cardmarket once (the login is kept in that profile):
+
+```bash
+"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
+  --remote-debugging-port=9222 \
+  --user-data-dir="$PWD/var/cardmarket-chrome-profile" \
+  https://www.cardmarket.com/en/Magic
+```
+
+The scripts attach to it and leave it open. (`--launch-chrome` also starts it
+when it is not running, but then closes it again at the end.) The cart lives
+on Cardmarket's server, so it also shows in any other browser logged in to the
+same account.
+
+**1. Scrape the list** — `qty name` lines (any printing) or Cardmarket links
+(exact printings, a repeated link = one more copy):
+
+```bash
+PYTHONPATH=. .venv/bin/python scripts/scrape_cardmarket_offers.py --wants-file export/new.txt --launch-chrome
+PYTHONPATH=. .venv/bin/python scripts/scrape_cardmarket_offers.py --links-file export/auction.txt --launch-chrome
+```
+
+A new list reads every printing of every card (~75 cards ≈ 2 h). Running the
+same command again later is a **price update**: only each card's 5 cheapest
+printings are re-read (≈ 75 min), older snapshots are kept as price history.
+Re-scrape shortly before filling the cart — offers sell out within hours, and
+the cheapest ones first.
+
+**2. Plan** — the cheapest set of sellers with real shipping (letter price per
+country, tracked from 25 EUR, tracked-only sellers; learned from earlier carts):
+
+```bash
+PYTHONPATH=. .venv/bin/python scripts/shopping_wizard.py \
+  --wants-file export/new.txt --shipping-from-db --shipping 3.5 \
+  --output var/output/shopping_plan.json
+```
+
+(`--links-file export/auction.txt` instead of `--wants-file` for a links list.)
+
+**3. Fill the cart:**
+
+```bash
+PYTHONPATH=. .venv/bin/python scripts/cardmarket_cart.py \
+  --plan var/output/shopping_plan.json --output var/output/cart_fill.json
+```
+
+It refuses to start on a non-empty cart. Sold-out, short or dearer offers are
+replaced from the live page where that costs at most 2 EUR more per copy; the
+log lists what was replaced and what is still missing. At the end it prints
+every shipment with Cardmarket's real shipping and stores those quotes (they
+improve the next plan). Review the cart in Chrome and buy there.
+
+**4. Add another list on top of the cart** (e.g. to see what more cards cost
+extra): scrape it (step 1), then plan it against the filled cart — sellers
+already in the cart ship for free until their order reaches 25 EUR:
+
+```bash
+PYTHONPATH=. .venv/bin/python scripts/scrape_cardmarket_offers.py --wants-file export/new2.txt --launch-chrome
+PYTHONPATH=. .venv/bin/python scripts/shopping_wizard.py \
+  --wants-file export/new2.txt --shipping-from-db --shipping 3.5 \
+  --on-top-of var/output/cart_fill.json --output var/output/plan_new2.json
+PYTHONPATH=. .venv/bin/python scripts/cardmarket_cart.py \
+  --plan var/output/plan_new2.json --allow-nonempty-cart --output var/output/cart_fill_new2.json
+```
+
+The plan's total is the **extra** cost. To leave cards out, remove them from
+the list file first. For a third list pass every cart fill so far:
+`--on-top-of var/output/cart_fill.json --on-top-of var/output/cart_fill_new2.json`.
+
+**5. Empty the cart** when you do not buy (Cardmarket dislikes carts kept
+full): `PYTHONPATH=. .venv/bin/python scripts/cardmarket_cart.py --empty-cart`.
+
 ## Cardmarket offers (Shopping Wizard data)
 
 [`scripts/scrape_cardmarket_offers.py`](scripts/scrape_cardmarket_offers.py) is
@@ -387,7 +469,9 @@ the data-collection half of a Cardmarket Shopping Wizard. For every card of a
 wants file it:
 
 1. searches Cardmarket for the card and lists **all expansions** that have it
-   (Art Series products are skipped);
+   (Art Series products are skipped). Only the exact card counts: "Solitude"
+   and "Solitude (V.2)" do, "Tempered in Solitude" does not; for a
+   double-faced card the front face is compared;
 2. opens each expansion's Singles page with the buyer filters
    (`sellerCountry`, `sellerType`, `sellerReputation`, `language`,
    `minCondition`);
@@ -404,14 +488,33 @@ PYTHONPATH=. .venv/bin/python scripts/scrape_cardmarket_offers.py \
 PYTHONPATH=. .venv/bin/python scripts/scrape_cardmarket_offers.py \
   --wants-file export/new.txt --launch-chrome \
   --db var/output/cardmarket_offers.db
+
+# exact printings: one Cardmarket link per line, a repeated link = one more copy
+PYTHONPATH=. .venv/bin/python scripts/scrape_cardmarket_offers.py \
+  --links-file export/auction.txt --launch-chrome
 ```
+
+A `--links-file` skips the search: every `/Products/Singles/<expansion>/<card>`
+link is opened directly with the buyer filters (a query string on the link, or a
+`/de/` site language, is ignored). A `/Cards/<card>` link means any printing and
+is searched like a wants-file name.
 
 Requests are spaced at least `--delay` seconds apart (default **2s**) for both
 page fetches and **Show more results** clicks, so the Cloudflare bot challenge
-rarely appears. The DB (`cards`, `products`, `offers`) is keyed by product URL,
-so a run resumes cheaply: cards already in the DB are skipped up front (and
-already-scraped products within a card are skipped too) unless you pass
-`--refresh` (and `--reset` deletes the DB first).
+rarely appears. The DB (`cards`, `products`, `offers`) is keyed by product URL.
+Every scrape of a product adds a timestamped snapshot, so price history is kept;
+the wizard only reads each product's latest one. Products scraped within
+`--max-age-hours` (default 12) are skipped, so an interrupted run resumes and a
+run on the next day refreshes everything; `--refresh` forces a re-scrape and
+`--reset` deletes the DB (and its history) first. A product the card's latest
+search no longer lists is ignored by the wizard.
+
+A rescrape does not re-read every printing: only each card's
+`--top-expansions` cheapest printings (default 5, ranked by the last scrape's
+cheapest English offer), printings not seen before, and the products of any
+`--keep-plan plan.json`. Expensive printings keep their last snapshot; this
+skips ~40% of the pages. The first scrape of a card, links files and
+`--top-expansions 0` read everything.
 `--max-cards`/`--max-expansions` cap a run for testing, `--filter KEY=VALUE`
 overrides a buyer filter, and `--report FILE.json` writes the full scrape
 report.
@@ -440,13 +543,55 @@ chosen sellers, splitting across sellers/expansions when that is cheaper.
 PYTHONPATH=. .venv/bin/python scripts/shopping_wizard.py \
   --wants-file export/new.txt --db var/output/cardmarket_offers.db \
   --shipping 3 --output var/output/shopping_plan.json
+
+# exact printings from a links file (scraped with --links-file first)
+PYTHONPATH=. .venv/bin/python scripts/shopping_wizard.py \
+  --links-file export/auction.txt --output var/output/auction_plan.json
 ```
+
+With `--links-file` each product link only buys that exact printing (two
+different Path to Exile links stay two separate wants), while a `/Cards/` link
+takes the cheapest printing.
 
 It prints the buy plan grouped by seller (with per-card prices and each seller's
 goods + shipping) and the goods/shipping/grand totals; `--output` also writes the
 plan as JSON. On the sample `export/new.txt` (75 cards, 170 copies) it goes from
 `549.92 EUR` for the naive cheapest-per-card split (140 sellers) to
 `~235 EUR` over 17 sellers.
+
+Offers whose cart button is greyed out ("the seller does not ship to your
+country", or a blacklist) are stored with `buyable = 0`, and the seller is
+remembered in `seller_status`; the wizard never plans with such sellers.
+
+## Cart check (real shipping costs)
+
+[`scripts/cardmarket_cart.py`](scripts/cardmarket_cart.py) puts a plan into the
+shopping cart of the logged-in debug Chrome, reads each seller's shipment
+(articles, value, shipping and method) and stores it in `shipping_quotes`. With
+`--shipping-from-db` (a country needs `--min-quotes`, default 1, letter quote)
+`shopping_wizard.py` uses real shipping instead of the flat
+fee: the median letter price per seller country, the tracked price once an
+order reaches 25 EUR (`--tracked-from`; Cardmarket only allows untracked
+letters below that), and the tracked price for sellers seen shipping tracked
+only. Countries without a quote use `--shipping` / `--tracked-shipping`.
+
+Offers sell out between the scrape and the cart: when a planned offer is gone,
+short or more than `--max-price-increase` dearer, the tool replaces the copies
+from the live rows of the same product page — sellers already in the plan first,
+a new seller only with `--new-seller-cost` added — as long as a copy costs at
+most `--max-substitute-extra` (default 2 EUR) more than planned and no letter
+order is pushed over 25 EUR. Nothing is ever bought; Cardmarket dislikes carts that
+are kept full, so empty it again:
+
+```bash
+# fill the cart, store the shipping quotes, empty the cart again
+PYTHONPATH=. .venv/bin/python scripts/cardmarket_cart.py \
+  --plan var/output/shopping_plan.json --empty-after
+
+# just empty the cart
+PYTHONPATH=. .venv/bin/python scripts/cardmarket_cart.py --empty-cart
+```
+
 
 ## Market service (for mtg-builder's /market tab)
 

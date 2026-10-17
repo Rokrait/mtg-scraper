@@ -1,10 +1,15 @@
 from bs4 import BeautifulSoup
 
 from mtg.deck import market_db
+import pytest
+
 from mtg.deck.scrapers.cardmarket_shopping import (
     Product,
     SinglesOffer,
+    WantedLink,
     parse_expansions,
+    parse_links,
+    parse_product_header,
     parse_singles_offers,
     search_name,
 )
@@ -113,6 +118,7 @@ def test_parse_singles_offers_extracts_fields():
         quantity=2,
         price_text="1,40 €",
         price_eur=1.4,
+        article_id=2151754714,
     )]
 
 
@@ -128,10 +134,80 @@ def test_market_db_roundtrip(tmp_path):
     assert count == 1
     assert market_db.product_scraped(conn, "https://example.test/p") is True
 
-    # re-scraping the same URL replaces, not duplicates, its offers
+    # re-scraping the same URL adds a snapshot: one current offer, two in history
     market_db.save_offers(
         conn, card_id=card_id, card_name="Adarkar Wastes", expansion="Ninth Edition",
         url="https://example.test/p", offers=offers)
     assert market_db.stats(conn) == {
-        "cards": 1, "products": 1, "offers": 1, "sellers": 1}
+        "cards": 1, "products": 1, "offers": 1, "sellers": 1, "offer_history": 2}
+    history = market_db.price_history(conn, "adarkar wastes")
+    assert [row["min_price"] for row in history] == [1.4, 1.4]
+    assert history[0]["scraped_at"] < history[1]["scraped_at"]
     conn.close()
+
+
+def test_scraped_checks_respect_max_age(tmp_path):
+    from datetime import timedelta
+    conn = market_db.connect(tmp_path / "offers.db")
+    card_id = market_db.upsert_card(conn, "Adarkar Wastes", "adarkar wastes")
+    assert market_db.card_scraped(conn, "adarkar wastes") is False
+    market_db.save_offers(
+        conn, card_id=card_id, card_name="Adarkar Wastes", expansion="Ninth Edition",
+        url="https://example.test/p", offers=[])
+    assert market_db.product_scraped(conn, "https://example.test/p", max_age=timedelta(hours=1))
+    assert market_db.card_scraped(conn, "adarkar wastes", max_age=timedelta(hours=1))
+    conn.execute("UPDATE products SET scraped_at = '2020-01-01T00:00:00+00:00'")
+    assert not market_db.product_scraped(
+        conn, "https://example.test/p", max_age=timedelta(hours=12))
+    assert not market_db.card_scraped(conn, "adarkar wastes", max_age=timedelta(hours=12))
+    assert market_db.product_scraped(conn, "https://example.test/p")
+    conn.close()
+
+
+def test_parse_links_counts_duplicates_and_canonicalises():
+    links = parse_links("""
+https://www.cardmarket.com/en/Magic/Products/Singles/The-Hobbit/Wood-Elves
+https://www.cardmarket.com/de/Magic/Products/Singles/Modern-Horizons-3/Nulldrifter
+# a comment
+https://www.cardmarket.com/en/Magic/Products/Singles/The-Hobbit/Wood-Elves?language=1
+2x https://www.cardmarket.com/en/Magic/Cards/Gauntlets-of-Light/
+""")
+    base = "https://www.cardmarket.com/en/Magic"
+    assert links == [
+        WantedLink(f"{base}/Products/Singles/The-Hobbit/Wood-Elves", 2),
+        WantedLink(f"{base}/Products/Singles/Modern-Horizons-3/Nulldrifter", 1),
+        WantedLink(f"{base}/Cards/Gauntlets-of-Light", 2),
+    ]
+    assert [link.is_product for link in links] == [True, True, False]
+    assert links[2].slug_name == "Gauntlets of Light"
+    with pytest.raises(ValueError, match="line 1"):
+        parse_links("Adarkar Wastes")
+
+
+def test_parse_product_header_splits_name_and_expansion():
+    soup = BeautifulSoup(
+        '<h1>Mutagenic Growth<span class="h4 text-muted"> New Phyrexia - Singles</span></h1>',
+        "lxml")
+    assert parse_product_header(soup) == ("Mutagenic Growth", "New Phyrexia")
+    assert parse_product_header(BeautifulSoup("<h1>Gauntlets of Light</h1>", "lxml")) == (
+        "Gauntlets of Light", None)
+
+
+SOLITUDE_HTML = """
+<div class="row">
+  <a class="card galleryBox" href="/en/Magic/Products/Singles/Modern-Horizons-2/Solitude">
+    <h2 class="card-title h3"><span class="expansion-symbol" aria-label="Modern Horizons 2"></span>
+      Solitude</h2></a>
+  <a class="card galleryBox" href="/en/Magic/Products/Singles/Modern-Horizons-2/Solitude-V2">
+    <h2 class="card-title h3"><span class="expansion-symbol" aria-label="Modern Horizons 2"></span>
+      Solitude (V.2)</h2></a>
+  <a class="card galleryBox" href="/en/Magic/Products/Singles/Kamigawa-Neon-Dynasty/Tempered-in-Solitude">
+    <h2 class="card-title h3"><span class="expansion-symbol" aria-label="Kamigawa: Neon Dynasty"></span>
+      Tempered in Solitude</h2></a>
+</div>
+"""
+
+
+def test_parse_expansions_needs_the_exact_card_name():
+    products = parse_expansions(BeautifulSoup(SOLITUDE_HTML, "lxml"), "Solitude")
+    assert [product.url.rsplit("/", 1)[-1] for product in products] == ["Solitude", "Solitude-V2"]
