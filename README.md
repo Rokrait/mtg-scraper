@@ -35,6 +35,7 @@ just refresh export/new3.csv # price update (data older than 1 h)
 just plan export/new3.csv    # pick the cheapest sellers -> plan JSON
 just cart export/new3.csv    # put the plan into the cart, compare plan vs real
 just add export/new3.csv     # refresh + plan + cart
+just best export/new3.csv    # plan + fill in up to 3 rounds, keep the cheapest real cart
 just replan export/new3.csv  # empty cart, plan with the shipping just learned, fill
 just history                 # planned vs real of every cart fill (--run N: details)
 just shipping                # shipping seen per country (--sellers --country Austria)
@@ -221,6 +222,7 @@ Run any script with `--help` for all options. The full option table is in
 | `scrape_cardmarket_offers.py` | Scrape every offer for a wants list into the Shopping-Wizard DB. |
 | `shopping_wizard.py` | Pick the cheapest sellers, counting shipping. |
 | `cardmarket_cart.py` | Fill the Cardmarket cart from a wizard plan and read real shipping. |
+| `cardmarket_best_cart.py` | Plan + fill the cart in rounds, re-planning after shipping surprises; keeps the cheapest real cart. |
 | `cart_history.py` | Planned vs real cart history; shipping seen per seller and country. |
 | `market_service.py` | HTTP job service for mtg-builder's `/market` tab. |
 | `scrape_mtgdecks.py` | Scrape MTGDecks.net tournament decks. |

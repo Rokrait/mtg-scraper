@@ -10,7 +10,10 @@ cart, so this module:
    **Put in shopping cart**;
 2. reads the shopping cart page: one shipment per seller with its article
    count, articles value and the shipping Cardmarket charges;
-3. optionally empties the cart again (Cardmarket frowns on carts kept full
+3. checks the cart against the wants list (``check_list``): every pinned
+   printing link must be in the cart with its copies, every name row with
+   its copies in any printing;
+4. optionally empties the cart again (Cardmarket frowns on carts kept full
    without buying), seller by seller with **Remove articles from this seller**.
 
 Nothing is ever bought.
@@ -34,8 +37,11 @@ from mtg.deck.scrapers.cardmarket_shopping import (
     ARTICLE_ROW_ID_RE,
     OFFER_ROW_SELECTOR,
     CardmarketShoppingScraper,
+    WantedLink,
+    canonical_link,
     offer_buyable,
 )
+from mtg.deck.scrapers.cardmarket_user_offers import WantedCard, normalize_card_name
 
 _log = logging.getLogger(__name__)
 
@@ -52,6 +58,11 @@ DEFAULT_MAX_SUBSTITUTE_EXTRA = 2.0
 DEFAULT_NEW_SELLER_COST = 1.5
 # Cardmarket only allows untracked shipping up to this order value.
 TRACKED_FROM = 25.0
+# Cardmarket names alternative printings "Void Mirror (V.3)" in the cart.
+VERSION_SUFFIX_RE = re.compile(r"\s*\(V\.\s*\d+\)\s*$", re.IGNORECASE)
+# Seconds to wait before retrying an add that Cardmarket refused (HTTP 403/429
+# come in bursts when the cart is filled quickly).
+DEFAULT_RETRY_WAIT = 20.0
 
 
 @dataclass(frozen=True)
@@ -206,6 +217,82 @@ def _shipping_option(option) -> tuple[str | None, float | None]:
     return match.group(1) or None, parse_price(match.group(2))
 
 
+def lines_added(before: Iterable[CartLine], after: Iterable[CartLine]) -> list[CartLine]:
+    """The cart articles ``after`` a fill that were not in the cart ``before``."""
+    had: dict[int, int] = {}
+    for line in before:
+        had[line.article_id] = had.get(line.article_id, 0) + line.amount
+    added = []
+    for line in after:
+        amount = line.amount - had.get(line.article_id, 0)
+        if amount > 0:
+            added.append(CartLine(line.seller, line.article_id, line.card, line.expansion,
+                                  line.url, amount, line.price))
+    return added
+
+
+def check_list(
+        lines: Iterable[CartLine],
+        names: Iterable[WantedCard],
+        links: Iterable[WantedLink],
+        link_names: dict[str, str] | None = None) -> list[dict]:
+    """Compare the cart articles of a fill with the list; one entry per mismatch.
+
+    A product link (``qty;name;link`` row or links file line) is matched only
+    by cart articles of exactly that printing; a name row (and a ``/Cards/``
+    link, named through ``link_names``: ``{url: card name}``) by the copies of
+    the card left over in any printing.  Copies of a card nobody asked for, or
+    more than wanted, are reported too.  Each entry is ``{"row", "url",
+    "wanted", "in_cart"}``; an empty list means the cart matches the list.
+    """
+    lines = [line for line in lines if line.card]
+    link_names = link_names or {}
+    by_url: dict[str, int] = {}
+    by_name: dict[str, int] = {}
+    url_name: dict[str, str] = {}
+    display: dict[str, str] = {}
+    for line in lines:
+        card = VERSION_SUFFIX_RE.sub("", line.card)
+        name = normalize_card_name(card)
+        by_name[name] = by_name.get(name, 0) + line.amount
+        display.setdefault(name, card)
+        url = canonical_link(line.url) if line.url else None
+        if url:
+            by_url[url] = by_url.get(url, 0) + line.amount
+            url_name[url] = name
+    wanted_name: dict[str, int] = {}
+    for card in names:
+        key = normalize_card_name(card.name)
+        wanted_name[key] = wanted_name.get(key, 0) + card.quantity
+        display.setdefault(key, card.name)
+    problems: list[dict] = []
+    pinned: dict[str, int] = {}
+    for link in links:
+        if not link.is_product:
+            name = link_names.get(link.url) or link.slug_name
+            key = normalize_card_name(name)
+            wanted_name[key] = wanted_name.get(key, 0) + link.quantity
+            display.setdefault(key, name)
+            continue
+        have = by_url.get(link.url, 0)
+        if link.url in url_name:
+            key = url_name[link.url]
+            pinned[key] = pinned.get(key, 0) + min(have, link.quantity)
+        if have < link.quantity:
+            label = display.get(url_name.get(link.url, ""), link.slug_name)
+            problems.append({"row": f"{link.quantity};{label};{link.url}", "url": link.url,
+                             "wanted": link.quantity, "in_cart": have})
+    for key in sorted(set(by_name) | set(wanted_name)):
+        # copies not taken by a pinned printing count for the card's name rows
+        have = by_name.get(key, 0) - pinned.get(key, 0)
+        want = wanted_name.get(key, 0)
+        if have != want:
+            label = display[key] if want else f"{display[key]} (other printing or extra)"
+            problems.append({"row": f"{want};{label}", "url": None,
+                             "wanted": want, "in_cart": have})
+    return problems
+
+
 def planned_articles(plan: dict) -> list[PlannedArticle]:
     """Flatten a ``plan_to_dict`` JSON plan into one entry per plan line."""
     return [
@@ -326,8 +413,9 @@ def pick_substitutes(
 class CardmarketCart(CardmarketShoppingScraper):
     """Drive the logged-in browser session to fill and read the shopping cart."""
 
-    def __init__(self, **kwargs) -> None:
+    def __init__(self, *, retry_wait: float = DEFAULT_RETRY_WAIT, **kwargs) -> None:
         super().__init__(**kwargs)
+        self.retry_wait = retry_wait
         # seller -> can the buyer put their articles in the cart, from every
         # product page visited (stored as seller_status by the CLI)
         self.seller_status: dict[str, bool] = {}
@@ -483,14 +571,25 @@ class CardmarketCart(CardmarketShoppingScraper):
         return results
 
     def _add(self, article_id: int, amount: int) -> bool:
-        """Put ``amount`` copies in the cart; ``False`` (logged) when that fails."""
-        try:
-            self._put_in_cart(article_id, amount)
-        except Exception as error:  # noqa: BLE001 - report, keep going
-            _log.warning("  could not add article %s: %s",
-                         article_id, str(error).splitlines()[0])
-            return False
-        return True
+        """Put ``amount`` copies in the cart; ``False`` (logged) when that fails.
+
+        A refusal with HTTP 403/429 (Cardmarket throttles fast adds) is retried
+        once after ``retry_wait`` seconds.
+        """
+        for attempt in (1, 2):
+            try:
+                self._put_in_cart(article_id, amount)
+                return True
+            except Exception as error:  # noqa: BLE001 - report, keep going
+                message = str(error).splitlines()[0]
+                if attempt == 1 and re.search(r"HTTP (403|429)\b", message):
+                    _log.warning("  could not add article %s: %s; retrying in %.0f s",
+                                 article_id, message, self.retry_wait)
+                    time.sleep(self.retry_wait)
+                    continue
+                _log.warning("  could not add article %s: %s", article_id, message)
+                return False
+        return False
 
 
 __all__ = [
@@ -501,6 +600,8 @@ __all__ = [
     "CartShipment",
     "OfferRow",
     "PlannedArticle",
+    "check_list",
+    "lines_added",
     "match_row",
     "parse_cart",
     "parse_cart_lines",

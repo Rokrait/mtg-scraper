@@ -74,7 +74,9 @@ def _print_runs(runs: list[dict]) -> None:
               f"{_money(run['planned_total_eur']):>7} {_money(run['total_eur']):>7} "
               f"{'' if diff is None else f'{diff:+6.2f}':>6}  "
               f"{run['goods_eur']:.2f} + {run['shipping_eur']:.2f}"
-              + (f"  without {', '.join(excluded)}" if excluded else ""))
+              + (f"  without {', '.join(excluded)}" if excluded else "")
+              + (f"  {run['missing_copies']} MISSING" if run["missing_copies"] else "")
+              + (f"  {run['extra_copies']} EXTRA" if run["extra_copies"] else ""))
 
 
 def _print_run(run: dict) -> None:
@@ -101,6 +103,16 @@ def _print_run(run: dict) -> None:
               f"{run['planned_total_eur']:.2f} EUR")
     print(f"  real    {run['goods_eur']:.2f} + {run['shipping_eur']:.2f} = "
           f"{run['total_eur']:.2f} EUR")
+    if run["list_problems"] is not None:
+        problems = json.loads(run["list_problems"])
+        print("\n  List check: " + ("every row is in the cart" if not problems else
+                                    f"{len(problems)} row(s) do not match"))
+        for problem in problems:
+            print(f"    {problem['row']}: {problem['in_cart']} in the cart, "
+                  f"{problem['wanted']} wanted")
+    for problem in json.loads(run["fill_problems"] or "[]"):
+        print(f"  not added: {problem['seller']} {problem['added']}/{problem['quantity']}x "
+              f"{problem['card']} ({problem['status']})")
     print("\n  Cards in the cart")
     for line in run["lines"]:
         print(f"    {line['seller']:<24} {line['amount']}x {line['card'] or '?'} "

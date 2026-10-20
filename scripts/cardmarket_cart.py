@@ -8,8 +8,10 @@ shipments are stored in the offers DB (``shipping_quotes``) so later wizard runs
 can use ``--shipping-from-db`` for per-country shipping estimates.
 
 After a fill it compares the plan with the real cart per seller (a seller that
-ships tracked only costs more than the planned letter) and stores the whole
-cart with the plan as a cart run (``cart_runs``, see ``scripts/cart_history.py``).
+ships tracked only costs more than the planned letter), checks with ``--list``
+that the cart holds every row of the list (a pinned printing link only counts
+that printing) and stores the whole cart with the plan as a cart run
+(``cart_runs``, see ``scripts/cart_history.py``).
 
 Nothing is bought.  Cardmarket does not like carts kept full without buying,
 so ``--empty-after`` removes everything again once the quotes are stored, and
@@ -56,9 +58,14 @@ from mtg.deck.scrapers.cardmarket_cart import (
     DEFAULT_MAX_PRICE_INCREASE,
     DEFAULT_MAX_SUBSTITUTE_EXTRA,
     DEFAULT_NEW_SELLER_COST,
+    DEFAULT_RETRY_WAIT,
     CardmarketCart,
+    check_list,
+    lines_added,
     planned_articles,
 )
+from mtg.deck.scrapers.cardmarket_shopping import parse_links, split_wants
+from mtg.deck.scrapers.cardmarket_user_offers import parse_wants
 
 _log = logging.getLogger(__name__)
 
@@ -115,6 +122,10 @@ def _build_parser() -> argparse.ArgumentParser:
         help="report a seller whose real shipping is this much above the plan "
              "(default: %(default)s EUR)")
     parser.add_argument("--output", type=Path, help="write the per-line results as JSON")
+    parser.add_argument(
+        "--retry-wait", type=float, default=DEFAULT_RETRY_WAIT,
+        help="seconds before retrying an add Cardmarket refused with HTTP 403/429 "
+             "(default: %(default)s)")
     parser.add_argument("--delay", type=float, default=2.0,
                         help="minimum seconds between Cardmarket requests (default: %(default)s)")
     parser.add_argument("--chrome-cdp-url", default="http://127.0.0.1:9222")
@@ -169,6 +180,9 @@ def _compare_with_plan(plan: dict, shipments, added: dict[str, int],
             diff = shipment.shipping_eur - order["shipping_eur"]
             note = (f"planned {order['goods_total_eur']:6.2f} + {order['shipping_eur']:5.2f}"
                     f"{' tracked' if order.get('tracked') else ''}")
+            short = order["goods_total_eur"] - shipment.articles_value_eur
+            if short > 0.005:
+                note += f"  goods {-short:+.2f} (not all added)"
             if diff > threshold:
                 note += f"  shipping {diff:+.2f} !"
                 surprises.append((shipment.seller, shipment.seller_country,
@@ -194,6 +208,32 @@ def _report_surprises(surprises, list_path: Path | None) -> None:
         "The DB now has these real shipping prices. Re-plan with them: "
         "`just replan %s` (empties the cart, plans, fills); to leave the seller(s) out: "
         "`just replan %s --exclude-seller %s`", target, target, sellers)
+
+
+def _read_list(path: Path):
+    """``(name rows, link rows)`` of a wants or links file (kind as in the Makefile)."""
+    text = path.read_text(encoding="utf-8")
+    rows = [line for line in text.splitlines() if not line.lstrip().startswith("#")]
+    if not any(";" in line for line in rows) and "cardmarket.com/" in text:
+        return [], parse_links(text)
+    return split_wants(parse_wants(text))
+
+
+def _check_list(db: Path, list_path: Path, lines) -> list[dict]:
+    """Report every list row the fill's cart articles do not match."""
+    names, links = _read_list(list_path)
+    conn = market_db.connect(db)
+    try:
+        link_names = {url: name for url, (name, _) in market_db.card_link_names(conn).items()}
+    finally:
+        conn.close()
+    problems = check_list(lines, names, links, link_names)
+    if not problems:
+        _log.info("List check: the cart holds every row of %s", list_path)
+    for problem in problems:
+        _log.warning("List check: %s -> %d in the cart, %d wanted",
+                     problem["row"], problem["in_cart"], problem["wanted"])
+    return problems
 
 
 def _save_seller_status(db: Path, statuses: dict[str, bool]) -> None:
@@ -223,7 +263,8 @@ def main(argv: list[str] | None = None) -> int:
         challenge_wait=args.challenge_wait,
         chrome_cdp_url=args.chrome_cdp_url,
         launch_chrome=args.launch_chrome,
-        chrome_user_data_dir=args.chrome_user_data_dir)
+        chrome_user_data_dir=args.chrome_user_data_dir,
+        retry_wait=args.retry_wait)
     try:
         if args.snapshot:
             lines = cart.read_lines()
@@ -257,6 +298,8 @@ def main(argv: list[str] | None = None) -> int:
                 raise SystemExit(
                     "error: the shopping cart is not empty; empty it first so the shipping "
                     "quotes only cover this plan, or pass --allow-nonempty-cart")
+            # what was in the cart before, so the list check sees only this fill
+            before = cart.read_lines() if args.list and not args.dry_run else []
             results = cart.add_plan(
                 articles, dry_run=args.dry_run, max_price_increase=args.max_price_increase,
                 substitute=not args.no_substitute,
@@ -296,6 +339,9 @@ def main(argv: list[str] | None = None) -> int:
                 seller = result.seller or result.article.seller
                 added[seller] = added.get(seller, 0) + result.added
             surprises = _compare_with_plan(plan, shipments, added, args.surprise)
+        list_problems = None
+        if not args.quotes_only and args.list and args.list.exists():
+            list_problems = _check_list(args.db, args.list, lines_added(before, lines))
         conn = market_db.connect(args.db)
         try:
             stored = market_db.save_shipping_quotes(
@@ -307,7 +353,13 @@ def main(argv: list[str] | None = None) -> int:
                     list_path=str(args.list) if args.list else None,
                     list_text=(args.list.read_text(encoding="utf-8")
                                if args.list and args.list.exists() else None),
-                    excluded_sellers=plan.get("excluded_sellers") or ())
+                    excluded_sellers=plan.get("excluded_sellers") or (),
+                    list_problems=list_problems,
+                    fill_problems=[
+                        {"seller": result.article.seller, "card": result.article.card,
+                         "url": result.article.url, "quantity": result.article.quantity,
+                         "added": result.added, "status": result.status}
+                        for result in problems])
                 _log.info("Stored the cart as run %d (scripts/cart_history.py --run %d)",
                           run_id, run_id)
         finally:

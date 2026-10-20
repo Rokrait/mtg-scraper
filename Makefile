@@ -24,7 +24,7 @@ NAME = $(basename $(notdir $(LIST)))
 LIST_FLAG = $$(if grep -v '^[[:space:]]*\#' "$(LIST)" | grep -q ';'; then echo --wants-file; elif grep -qs 'cardmarket\.com/' "$(LIST)"; then echo --links-file; else echo --wants-file; fi)
 
 .DEFAULT_GOAL := help
-.PHONY: help chrome check-list scrape refresh plan cart add replan history shipping empty-cart cart-status test
+.PHONY: help chrome check-list scrape refresh plan cart add best replan history shipping empty-cart cart-status test
 
 help:
 	@echo "Cardmarket buying workflow (LIST = wants file or links file)"
@@ -37,6 +37,7 @@ help:
 	@echo "  make refresh LIST=export/new2.txt  update prices (re-reads data older than 1 h)"
 	@echo "  make plan LIST=export/new2.txt     cheapest sellers, on top of the current cart"
 	@echo "  make cart LIST=export/new2.txt     put the plan into the cart"
+	@echo "  make best LIST=export/new2.txt     plan + fill in up to 3 rounds, keep the cheapest"
 	@echo "  make replan LIST=export/new2.txt   empty the cart, plan again, fill it again"
 	@echo "  make history [ARGS=export/new2.txt] planned vs real of every cart fill"
 	@echo "  make shipping                      shipping seen per seller country"
@@ -88,6 +89,14 @@ cart: check-list chrome
 		--output $(CART)/fill-$(NAME)-$$(date +%Y%m%d-%H%M%S).json $(ARGS)
 
 add: refresh plan cart
+
+# Plan + fill in rounds (empty cart first); a shipping surprise triggers another
+# round, the cheapest real cart is kept. ARGS: --rounds N, wizard options.
+best: check-list chrome
+	@mkdir -p $(PLANS) $(CART)
+	$(RUN) scripts/cardmarket_best_cart.py $(LIST_FLAG) "$(LIST)" --db $(DB) \
+		--shipping $(SHIPPING) --chrome-cdp-url $(CDP) --name $(NAME) \
+		--plans-dir $(PLANS) --cart-dir $(CART) $(ARGS)
 
 # After a shipping surprise: the DB knows the real prices now, so plan again
 # from an empty cart. ARGS go to the wizard (e.g. --exclude-seller NeuesLeben).

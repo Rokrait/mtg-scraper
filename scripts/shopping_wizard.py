@@ -156,8 +156,10 @@ def _seller_shipping(conn, args) -> tuple[dict[str, ShippingRate], str]:
                      args.min_quotes, args.shipping)
         return {}, flat
     for country, estimate in sorted(estimates.items()):
-        _log.info("Shipping estimate %-12s %.2f + %.3f/copy EUR, tracked %s (%d quotes)%s",
-                  country, estimate["base"], estimate["per_article"],
+        _log.info("Shipping estimate %-12s letter %s EUR, tracked %s (%d quotes)%s",
+                  country, ", ".join(
+                      f"{price:.2f}" if start == 1 else f"{price:.2f} from {start} copies"
+                      for start, price in estimate["letter_steps"]),
                   f"{estimate['tracked']:.2f}" if estimate["tracked"] is not None else "?",
                   estimate["quotes"],
                   f", {estimate['tracked_only_share']:.0%} of small carts tracked only"
@@ -169,12 +171,16 @@ def _seller_shipping(conn, args) -> tuple[dict[str, ShippingRate], str]:
         if estimate is not None:
             tracked = (estimate["tracked"] if estimate["tracked"] is not None
                        else args.tracked_shipping)
-            base = estimate["base"]
+            base, steps = estimate["base"], estimate["letter_steps"]
             # A seller never seen in a cart may ship tracked only (no letter):
             # expect the tracked price as often as the country's sellers did.
             if not args.no_tracked_only_risk and seller not in quoted:
-                base += estimate["tracked_only_share"] * max(tracked - base, 0.0)
-            rates[seller] = ShippingRate(base, estimate["per_article"], tracked)
+                share = estimate["tracked_only_share"]
+                base += share * max(tracked - base, 0.0)
+                steps = tuple((start, price + share * max(tracked - price, 0.0))
+                              for start, price in steps)
+            rates[seller] = ShippingRate(
+                base, estimate["per_article"], tracked, letter_steps=steps)
     # sellers seen shipping tracked-only (no letter) pay that on every order
     for seller, price in market_db.seller_shipping_quotes(
             conn, tracked_from=args.tracked_from).items():

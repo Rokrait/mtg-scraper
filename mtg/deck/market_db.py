@@ -29,7 +29,10 @@ Tables:
                 shipping estimates of the Shopping Wizard.
     cart_runs — one row per ``cardmarket_cart.py`` fill: the list, the plan
                 it filled (JSON, so the plan history survives ``just plan``
-                overwriting the file) and planned vs real totals
+                overwriting the file), planned vs real totals, the copies the
+                cart is missing or has too many against the list
+                (``list_problems``) and the plan lines that could not be added
+                (``fill_problems``)
     cart_run_shipments — every shipment of the cart after that fill: what
                 the plan expected from the seller (goods, shipping, tracked)
                 next to what Cardmarket charged and which methods it offered
@@ -121,7 +124,11 @@ CREATE TABLE IF NOT EXISTS cart_runs (
     shipping_eur REAL NOT NULL,
     total_eur REAL NOT NULL,
     seller_count INTEGER NOT NULL,
-    article_count INTEGER NOT NULL
+    article_count INTEGER NOT NULL,
+    missing_copies INTEGER,
+    extra_copies INTEGER,
+    list_problems TEXT,
+    fill_problems TEXT
 );
 
 CREATE TABLE IF NOT EXISTS cart_run_shipments (
@@ -172,6 +179,10 @@ _MIGRATIONS = (
     ("products", "listed", "INTEGER NOT NULL DEFAULT 1"),
     ("offers", "buyable", "INTEGER"),
     ("shipping_quotes", "shipping_options", "TEXT"),
+    ("cart_runs", "missing_copies", "INTEGER"),
+    ("cart_runs", "extra_copies", "INTEGER"),
+    ("cart_runs", "list_problems", "TEXT"),
+    ("cart_runs", "fill_problems", "TEXT"),
 )
 
 
@@ -448,8 +459,13 @@ def shipping_estimates(
     ``tracked_from`` that still went tracked (the seller offered no letter;
     common for Austria).  Countries with fewer than ``min_quotes`` letter
     quotes are left out, so callers fall back to their defaults.  Returns
-    ``{country: {"base", "per_article", "tracked", "tracked_only_share",
-    "quotes", "mean_shipping", "mean_articles"}}``.
+    ``letter_steps`` is the letter price by copies, ``((from copies,
+    price), ...)``: the median letter per article count, made non-decreasing
+    (a heavier letter never costs less) and kept where the price changes —
+    Germany's 1.25 EUR letter becomes 1.40 EUR from the 5th copy.
+    Returns ``{country: {"base", "per_article", "tracked",
+    "tracked_only_share", "letter_steps", "quotes", "mean_shipping",
+    "mean_articles"}}``.
     """
     by_country: dict[str, list[tuple[int, float]]] = {}
     tracked_by_country: dict[str, list[float]] = {}
@@ -487,11 +503,26 @@ def shipping_estimates(
             "per_article": 0.0,
             "tracked": tracked[len(tracked) // 2] if tracked else None,
             "tracked_only_share": round(tracked_only / below, 4) if below else 0.0,
+            "letter_steps": _letter_steps(points),
             "quotes": n,
             "mean_shipping": round(sum(letters) / n, 4),
             "mean_articles": round(sum(x for x, _ in points) / n, 2),
         }
     return estimates
+
+
+def _letter_steps(points: list[tuple[int, float]]) -> tuple[tuple[int, float], ...]:
+    """``(article count, letter price)`` quotes -> non-decreasing price steps."""
+    by_count: dict[int, list[float]] = {}
+    for count, price in points:
+        by_count.setdefault(count, []).append(price)
+    steps: list[tuple[int, float]] = []
+    for count in sorted(by_count):
+        prices = sorted(by_count[count])
+        price = max(prices[len(prices) // 2], steps[-1][1] if steps else 0.0)
+        if not steps or price > steps[-1][1] + 1e-9:
+            steps.append((count if steps else 1, price))
+    return tuple(steps)
 
 
 def seller_shipping_quotes(
@@ -517,14 +548,18 @@ def seller_shipping_quotes(
 def save_cart_run(
         conn: sqlite3.Connection, *, shipments, lines=(), plan: dict | None = None,
         source: str | None = None, list_path: str | None = None,
-        list_text: str | None = None, excluded_sellers=()) -> int:
+        list_text: str | None = None, excluded_sellers=(),
+        list_problems: list[dict] | None = None,
+        fill_problems: list[dict] | None = None) -> int:
     """Store the whole cart after a fill, next to the plan it came from.
 
     ``shipments`` are the cart's shipments (``CartShipment``-like), ``lines``
     its articles (``CartLine``-like).  Each shipment gets the plan's goods,
     shipping and tracked flag for that seller (``NULL`` when the seller was
-    not in the plan, e.g. already in the cart from another list).  Returns the
-    new run id.
+    not in the plan, e.g. already in the cart from another list).
+    ``list_problems`` (see ``cardmarket_cart.check_list``; ``None``: not
+    checked) gives ``missing_copies`` / ``extra_copies``.  Returns the new run
+    id.
     """
     planned = {order["seller"]: order for order in (plan or {}).get("sellers", ())}
     goods = round(sum(shipment.articles_value_eur for shipment in shipments), 2)
@@ -532,14 +567,21 @@ def save_cart_run(
     cursor = conn.execute(
         "INSERT INTO cart_runs(created_at, source, list_path, list_text, plan_json, "
         "excluded_sellers, planned_goods_eur, planned_shipping_eur, planned_total_eur, "
-        "goods_eur, shipping_eur, total_eur, seller_count, article_count) "
-        "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "goods_eur, shipping_eur, total_eur, seller_count, article_count, "
+        "missing_copies, extra_copies, list_problems, fill_problems) "
+        "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (_now(), source, list_path, list_text,
          json.dumps(plan, ensure_ascii=False) if plan is not None else None,
          json.dumps(sorted(excluded_sellers), ensure_ascii=False),
          (plan or {}).get("goods_total_eur"), (plan or {}).get("shipping_total_eur"),
          (plan or {}).get("grand_total_eur"), goods, shipping, round(goods + shipping, 2),
-         len(shipments), sum(shipment.article_count for shipment in shipments)))
+         len(shipments), sum(shipment.article_count for shipment in shipments),
+         None if list_problems is None else sum(
+             max(p["wanted"] - p["in_cart"], 0) for p in list_problems),
+         None if list_problems is None else sum(
+             max(p["in_cart"] - p["wanted"], 0) for p in list_problems),
+         None if list_problems is None else json.dumps(list_problems, ensure_ascii=False),
+         json.dumps(fill_problems or [], ensure_ascii=False)))
     run_id = int(cursor.lastrowid)
     conn.executemany(
         "INSERT INTO cart_run_shipments(run_id, seller, seller_country, article_count, "
@@ -571,7 +613,8 @@ def cart_runs(conn: sqlite3.Connection, *, source: str | None = None,
     return [dict(row) for row in conn.execute(
         "SELECT id, created_at, source, list_path, excluded_sellers, planned_goods_eur, "
         "planned_shipping_eur, planned_total_eur, goods_eur, shipping_eur, total_eur, "
-        f"seller_count, article_count FROM cart_runs {where} ORDER BY id DESC"
+        f"seller_count, article_count, missing_copies, extra_copies "
+        f"FROM cart_runs {where} ORDER BY id DESC"
         + (" LIMIT ?" if limit else ""), params)]
 
 

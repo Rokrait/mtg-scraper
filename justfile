@@ -27,6 +27,10 @@ plan list *args:
 cart list *args:
     make --no-print-directory cart LIST="{{list}}" ARGS="{{args}}"
 
+# Plan + fill in up to 3 rounds from an empty cart, re-planning after a shipping surprise; keeps the cheapest real cart
+best list *args:
+    make --no-print-directory best LIST="{{list}}" ARGS="{{args}}"
+
 # Empty the cart, plan again with the shipping just learned, fill again: `just replan export/new3.csv --exclude-seller NeuesLeben`
 replan list *args:
     make --no-print-directory replan LIST="{{list}}" ARGS="{{args}}"

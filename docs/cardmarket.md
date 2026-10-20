@@ -294,6 +294,7 @@ just scrape export/new3.csv  # only scrape (a new list reads every printing)
 just refresh export/new3.csv # only update prices (data older than 1 h)
 just plan export/new3.csv    # only plan → var/output/plans/new3.json
 just cart export/new3.csv    # only put that plan into the cart
+just best export/new3.csv    # plan + fill in up to 3 rounds, keep the cheapest
 just replan export/new3.csv  # empty the cart, plan again, fill again
 just history                 # planned vs real of every cart fill
 just shipping                # shipping seen per seller country
@@ -364,6 +365,14 @@ log lists what was replaced and what is still missing. At the end it prints
 every shipment with Cardmarket's real shipping and stores those quotes (they
 improve the next plan). Review the cart in Chrome and buy there.
 
+**List check.** After the fill it compares what Cardmarket's cart page shows
+for this fill's articles with the list: a `qty;name;link` row only counts
+copies of exactly that printing, a name row the remaining copies in any
+printing. A missing copy (an add refused with HTTP 403 — retried once after
+20 s, `--retry-wait` — or a sold-out offer without a substitute), a wrong
+printing or extra copies are logged as `List check:` warnings and stored with
+the cart run (`just history` shows MISSING / EXTRA).
+
 It then prints the plan next to the real cart per seller and warns about every
 seller whose shipping is more than `--surprise` (0.25 EUR) above the plan — e.g.
 an Austrian seller planned as a 1.75 letter that offers only a 6.85 tracked
@@ -372,6 +381,16 @@ letter. The DB knows that price from now on, so `just replan export/new3.csv`
 `just replan export/new3.csv --exclude-seller NeuesLeben,Flotschy` leaves sellers
 out (`--exclude-seller` is a `shopping_wizard.py` option). `replan` empties the
 **whole** cart, including articles of other lists.
+
+`just best export/new3.csv` does those rounds by itself (start with an empty
+cart; `--rounds 3` by default): plan → fill → compare. A round whose cart holds
+the whole list and costs what was planned ends it — the estimates were right, so any other combination
+is dearer. After a surprise it empties the cart and plans again with the price
+just learned; if that gives a plan already tried, the surprise sellers and the
+sellers whose adds failed are left out. A cart that misses copies is never
+final. At the end the cheapest real cart among those closest to the list is put
+back in the cart and copied to
+`var/output/plans/<list>.json`. Every round is a cart run in `just history`.
 
 **Cart history.** Every fill is stored as a cart run (`cart_runs`,
 `cart_run_shipments`, `cart_run_lines` in the offers DB): the list text, the plan
@@ -536,6 +555,8 @@ letters below that), and the tracked price for sellers seen shipping tracked
 only. A seller with no cart quote of its own pays the letter price plus its
 country's tracked-only share of the tracked surcharge (Austria: about 40% of the
 small carts had no letter option); `--no-tracked-only-risk` turns that off.
+Letters are priced by copies, from the quotes per article count: a German
+letter is 1.25 EUR up to 4 copies and 1.40 EUR from the 5th.
 Countries without a quote use `--shipping` / `--tracked-shipping`.
 
 Offers sell out between the scrape and the cart: when a planned offer is gone,

@@ -85,12 +85,27 @@ class ShippingRate:
     ``tracked`` is the price once the order's goods reach the untracked limit
     (``None``: no limit known); ``tracked_from`` overrides the wizard's limit
     for this seller, e.g. lowered by what is already in the cart there.
+    ``letter_steps`` replaces ``base + per_article x copies`` for letters:
+    ``((from copies, price), ...)`` ascending, e.g. ``((1, 1.25), (5, 1.40))``
+    for a German letter that gets dearer from the 5th copy.
     """
 
     base: float
     per_article: float = 0.0
     tracked: float | None = None
     tracked_from: float | None = None
+    letter_steps: tuple[tuple[int, float], ...] = ()
+
+    def letter(self, copies: int) -> float:
+        """The untracked price of an order with ``copies`` copies."""
+        if not self.letter_steps:
+            return self.base + self.per_article * copies
+        price = self.letter_steps[0][1]
+        for start, step in self.letter_steps:
+            if copies < start:
+                break
+            price = step
+        return price
 
 
 @dataclass
@@ -350,7 +365,7 @@ class ShoppingWizard:
     def _shipping(self, seller: str, goods: float, copies: int) -> tuple[float, bool]:
         """``(shipping, tracked)`` for an order of ``goods`` EUR and ``copies``."""
         rate = self._rate(seller)
-        letter = rate.base + rate.per_article * copies
+        letter = rate.letter(copies)
         if rate.tracked is not None and goods >= self._limit(seller) - 1e-9:
             return max(letter, rate.tracked), True
         return letter, False
@@ -631,8 +646,7 @@ class ShoppingWizard:
                 shipping, tracked = self._shipping(seller, goods[seller], copies[seller])
                 if not tracked:
                     continue
-                rate = self._rate(seller)
-                saving = shipping - (rate.base + rate.per_article * copies[seller])
+                saving = shipping - self._rate(seller).letter(copies[seller])
                 # one candidate per copy: its cheapest replacement elsewhere
                 moves: list[tuple[float, list, OfferView]] = []
                 spare = dict(used)
