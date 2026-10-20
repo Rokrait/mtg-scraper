@@ -526,7 +526,6 @@ PYTHONPATH=. .venv/bin/python scripts/cardmarket_cart.py \
 PYTHONPATH=. .venv/bin/python scripts/cardmarket_cart.py --empty-cart
 ```
 
-
 ## Market service (for mtg-builder's /market tab)
 
 [`scripts/market_service.py`](../scripts/market_service.py) is a small HTTP wrapper
