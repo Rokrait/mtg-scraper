@@ -281,10 +281,17 @@ def main(argv: list[str] | None = None) -> int:
 
     def product_filter(product) -> bool:
         if not args.refresh and market_db.product_scraped(conn, product.url, max_age=max_age):
-            return False
+            if market_db.product_has_buyable_offers(conn, product.url):
+                return False
+            _log.info("Re-scraping %s: its last snapshot has no buyable offers", product.url)
+            return True
         if (args.top_expansions and product.url not in keep_urls
                 and market_db.product_scraped(conn, product.url)):
             key = normalize_card_name(product.card_name)
+            # Do not prune a card that has no usable offers at all: all its
+            # printings must be re-read to recover from a bad snapshot.
+            if not market_db.card_has_buyable_offers(conn, key):
+                return True
             if key not in cheapest:
                 cheapest[key] = set(market_db.cheapest_products(
                     conn, key, args.top_expansions))
@@ -308,20 +315,26 @@ def main(argv: list[str] | None = None) -> int:
             # exact printings are always wanted: only skip fresh ones
             report["links"] = _scrape_links(
                 scraper, conn, links, sink,
-                lambda product: args.refresh or not market_db.product_scraped(
-                    conn, product.url, max_age=max_age))
+                # A fresh product whose snapshot has no buyable offer (for example
+                # because the browser was not logged in) must be re-read.
+                lambda product: args.refresh or not (
+                    market_db.product_scraped(conn, product.url, max_age=max_age)
+                    and market_db.product_has_buyable_offers(conn, product.url)))
             # /Cards/ links mean any printing: search them like wanted names
             wants = wants + report["links"].pop("any_printing")
         if not args.refresh:
             before = len(wants)
             wants = [
                 wanted for wanted in wants
-                if not market_db.card_scraped(
-                    conn, normalize_card_name(wanted.name), max_age=max_age)]
+                if not (
+                    market_db.card_scraped(
+                        conn, normalize_card_name(wanted.name), max_age=max_age)
+                    and market_db.card_has_buyable_offers(
+                        conn, normalize_card_name(wanted.name)))]
             if before - len(wants):
                 _log.info(
-                    "Skipping %d card(s) scraped in the last %g h (pass --refresh to "
-                    "re-scrape)", before - len(wants), args.max_age_hours)
+                    "Skipping %d card(s) with fresh, buyable offers (pass --refresh to "
+                    "re-scrape)", before - len(wants))
         if max_expansions:
             # scrape the wanted cards but cap each card's expansions
             report.update(_scrape_capped(

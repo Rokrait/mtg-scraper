@@ -294,6 +294,9 @@ just scrape export/new3.csv  # only scrape (a new list reads every printing)
 just refresh export/new3.csv # only update prices (data older than 1 h)
 just plan export/new3.csv    # only plan → var/output/plans/new3.json
 just cart export/new3.csv    # only put that plan into the cart
+just replan export/new3.csv  # empty the cart, plan again, fill again
+just history                 # planned vs real of every cart fill
+just shipping                # shipping seen per seller country
 just cart-status             # what is in the cart right now
 just empty-cart              # empty the cart
 just chrome                  # start the scraper Chrome
@@ -360,6 +363,26 @@ replaced from the live page where that costs at most 2 EUR more per copy; the
 log lists what was replaced and what is still missing. At the end it prints
 every shipment with Cardmarket's real shipping and stores those quotes (they
 improve the next plan). Review the cart in Chrome and buy there.
+
+It then prints the plan next to the real cart per seller and warns about every
+seller whose shipping is more than `--surprise` (0.25 EUR) above the plan — e.g.
+an Austrian seller planned as a 1.75 letter that offers only a 6.85 tracked
+letter. The DB knows that price from now on, so `just replan export/new3.csv`
+(empty cart → plan → fill) usually finds a cheaper set of sellers;
+`just replan export/new3.csv --exclude-seller NeuesLeben,Flotschy` leaves sellers
+out (`--exclude-seller` is a `shopping_wizard.py` option). `replan` empties the
+**whole** cart, including articles of other lists.
+
+**Cart history.** Every fill is stored as a cart run (`cart_runs`,
+`cart_run_shipments`, `cart_run_lines` in the offers DB): the list text, the plan
+JSON (plans in `var/output/plans/` are overwritten by the next `just plan`), each
+seller's planned goods/shipping next to the real shipment and offered methods,
+and every card in the cart. `just history` lists the runs (planned vs real
+totals, copies), `just history export/new3.csv` only that list's,
+`just history --run 5` one run in detail. `just shipping` shows per seller
+country (`--sellers` per seller, `--country Austria`) how often a cart below
+25 EUR still went tracked, and the letter/tracked prices seen. The Trustee
+Service fee (a few cents) is not read.
 
 **4. Add another list on top of the cart** (e.g. to see what more cards cost
 extra): scrape it (step 1), then plan it against the filled cart — sellers
@@ -438,8 +461,11 @@ Every scrape of a product adds a timestamped snapshot, so price history is kept;
 the wizard only reads each product's latest one. Products scraped within
 `--max-age-hours` (default 12) are skipped, so an interrupted run resumes and a
 run on the next day refreshes everything; `--refresh` forces a re-scrape and
-`--reset` deletes the DB (and its history) first. A product the card's latest
-search no longer lists is ignored by the wizard.
+`--reset` deletes the DB (and its history) first. A fresh product whose snapshot
+has **no buyable offer** (for example because the browser was logged out) is
+re-read anyway, and `--top-expansions` does not prune a card with no usable
+offers. A product the card's latest search no longer lists is ignored by the
+wizard.
 
 A rescrape does not re-read every printing: only each card's
 `--top-expansions` cheapest printings (default 5, ranked by the last scrape's
@@ -507,7 +533,10 @@ shopping cart of the logged-in debug Chrome, reads each seller's shipment
 fee: the median letter price per seller country, the tracked price once an
 order reaches 25 EUR (`--tracked-from`; Cardmarket only allows untracked
 letters below that), and the tracked price for sellers seen shipping tracked
-only. Countries without a quote use `--shipping` / `--tracked-shipping`.
+only. A seller with no cart quote of its own pays the letter price plus its
+country's tracked-only share of the tracked surcharge (Austria: about 40% of the
+small carts had no letter option); `--no-tracked-only-risk` turns that off.
+Countries without a quote use `--shipping` / `--tracked-shipping`.
 
 Offers sell out between the scrape and the cart: when a planned offer is gone,
 short or more than `--max-price-increase` dearer, the tool replaces the copies

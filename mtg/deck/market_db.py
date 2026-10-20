@@ -27,6 +27,14 @@ Tables:
                 cart: seller, seller country, article count, articles value and
                 the shipping Cardmarket charged.  These feed the per-country
                 shipping estimates of the Shopping Wizard.
+    cart_runs — one row per ``cardmarket_cart.py`` fill: the list, the plan
+                it filled (JSON, so the plan history survives ``just plan``
+                overwriting the file) and planned vs real totals
+    cart_run_shipments — every shipment of the cart after that fill: what
+                the plan expected from the seller (goods, shipping, tracked)
+                next to what Cardmarket charged and which methods it offered
+    cart_run_lines — every article in the cart after that fill (seller,
+                card, printing, copies, price)
 
 The DB is keyed by the product URL, so a run is resumable: products scraped
 recently can be skipped and only new or stale pages are fetched.
@@ -98,11 +106,59 @@ CREATE TABLE IF NOT EXISTS shipping_quotes (
     shipping_options TEXT
 );
 
+CREATE TABLE IF NOT EXISTS cart_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT NOT NULL,
+    source TEXT,
+    list_path TEXT,
+    list_text TEXT,
+    plan_json TEXT,
+    excluded_sellers TEXT,
+    planned_goods_eur REAL,
+    planned_shipping_eur REAL,
+    planned_total_eur REAL,
+    goods_eur REAL NOT NULL,
+    shipping_eur REAL NOT NULL,
+    total_eur REAL NOT NULL,
+    seller_count INTEGER NOT NULL,
+    article_count INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS cart_run_shipments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id INTEGER NOT NULL REFERENCES cart_runs(id) ON DELETE CASCADE,
+    seller TEXT NOT NULL,
+    seller_country TEXT,
+    article_count INTEGER NOT NULL,
+    articles_value_eur REAL NOT NULL,
+    shipping_eur REAL NOT NULL,
+    shipping_method TEXT,
+    shipping_options TEXT,
+    planned_goods_eur REAL,
+    planned_shipping_eur REAL,
+    planned_tracked INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS cart_run_lines (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id INTEGER NOT NULL REFERENCES cart_runs(id) ON DELETE CASCADE,
+    seller TEXT NOT NULL,
+    article_id INTEGER,
+    card TEXT,
+    expansion TEXT,
+    url TEXT,
+    amount INTEGER NOT NULL,
+    price_eur REAL NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_products_card ON products(card_id);
 CREATE INDEX IF NOT EXISTS idx_offers_product ON offers(product_id);
 CREATE INDEX IF NOT EXISTS idx_offers_seller ON offers(seller);
 CREATE INDEX IF NOT EXISTS idx_offers_product_time ON offers(product_id, scraped_at);
 CREATE INDEX IF NOT EXISTS idx_shipping_quotes_country ON shipping_quotes(seller_country);
+CREATE INDEX IF NOT EXISTS idx_cart_runs_source ON cart_runs(source);
+CREATE INDEX IF NOT EXISTS idx_cart_run_shipments_run ON cart_run_shipments(run_id);
+CREATE INDEX IF NOT EXISTS idx_cart_run_lines_run ON cart_run_lines(run_id);
 
 CREATE VIEW IF NOT EXISTS current_offers AS
     SELECT o.* FROM offers o JOIN products p ON p.id = o.product_id
@@ -179,6 +235,26 @@ def card_scraped(
         "SELECT p.scraped_at FROM products p JOIN cards c ON c.id = p.card_id "
         "WHERE c.normalized_name = ? AND p.listed = 1", (normalized_name,)).fetchall()
     return bool(rows) and all(_fresh(row["scraped_at"], max_age) for row in rows)
+
+
+def product_has_buyable_offers(conn: sqlite3.Connection, url: str) -> bool:
+    """True when the product's latest snapshot has a priced, buyable offer."""
+    row = conn.execute(
+        "SELECT 1 FROM current_offers o JOIN products p ON p.id = o.product_id "
+        "WHERE p.url = ? AND o.price_eur IS NOT NULL AND o.seller IS NOT NULL "
+        "AND (o.buyable IS NULL OR o.buyable = 1) LIMIT 1", (url,)).fetchone()
+    return row is not None
+
+
+def card_has_buyable_offers(conn: sqlite3.Connection, normalized_name: str) -> bool:
+    """True when a listed product of the card has a priced, buyable offer."""
+    row = conn.execute(
+        "SELECT 1 FROM current_offers o JOIN products p ON p.id = o.product_id "
+        "JOIN cards c ON c.id = p.card_id "
+        "WHERE c.normalized_name = ? AND p.listed = 1 "
+        "AND o.price_eur IS NOT NULL AND o.seller IS NOT NULL "
+        "AND (o.buyable IS NULL OR o.buyable = 1) LIMIT 1", (normalized_name,)).fetchone()
+    return row is not None
 
 
 def mark_listed(conn: sqlite3.Connection, card_id: int, urls) -> int:
@@ -357,7 +433,9 @@ def _tracked(method: str | None) -> bool:
     return "track" in (method or "").casefold()
 
 
-def shipping_estimates(conn: sqlite3.Connection, *, min_quotes: int = 1) -> dict[str, dict]:
+def shipping_estimates(
+        conn: sqlite3.Connection, *, min_quotes: int = 1,
+        tracked_from: float = 25.0) -> dict[str, dict]:
     """Per seller country: the letter price (``base``) and the tracked price.
 
     ``base`` is the median of the untracked (letter) quotes: letter prices are
@@ -366,17 +444,26 @@ def shipping_estimates(conn: sqlite3.Connection, *, min_quotes: int = 1) -> dict
     ``per_article`` stays 0.  ``tracked`` is the
     median over quotes of the cheapest tracked method Cardmarket offered (or
     charged), i.e. what an order above the untracked value limit (~25 EUR)
-    costs.  Countries with fewer than ``min_quotes`` letter quotes are left
-    out, so callers fall back to their defaults.  Returns ``{country:
-    {"base", "per_article", "tracked", "quotes", "mean_shipping",
-    "mean_articles"}}``.
+    costs.  ``tracked_only_share`` is the share of the country's carts below
+    ``tracked_from`` that still went tracked (the seller offered no letter;
+    common for Austria).  Countries with fewer than ``min_quotes`` letter
+    quotes are left out, so callers fall back to their defaults.  Returns
+    ``{country: {"base", "per_article", "tracked", "tracked_only_share",
+    "quotes", "mean_shipping", "mean_articles"}}``.
     """
     by_country: dict[str, list[tuple[int, float]]] = {}
     tracked_by_country: dict[str, list[float]] = {}
+    # country -> [carts below the untracked limit, of those shipped tracked]
+    small: dict[str, list[int]] = {}
     for row in conn.execute(
-            "SELECT seller_country, article_count, shipping_eur, shipping_method, "
-            "shipping_options FROM shipping_quotes WHERE seller_country IS NOT NULL"):
+            "SELECT seller_country, article_count, articles_value_eur, shipping_eur, "
+            "shipping_method, shipping_options FROM shipping_quotes "
+            "WHERE seller_country IS NOT NULL"):
         country = row["seller_country"]
+        if row["articles_value_eur"] < tracked_from:
+            counts = small.setdefault(country, [0, 0])
+            counts[0] += 1
+            counts[1] += int(_tracked(row["shipping_method"]))
         tracked = [price for name, price in json.loads(row["shipping_options"] or "[]")
                    if _tracked(name)]
         if _tracked(row["shipping_method"]):
@@ -394,10 +481,12 @@ def shipping_estimates(conn: sqlite3.Connection, *, min_quotes: int = 1) -> dict
         n = len(points)
         letters = sorted(y for _, y in points)
         tracked = sorted(tracked_by_country.get(country, ()))
+        below, tracked_only = small.get(country, (0, 0))
         estimates[country] = {
             "base": letters[n // 2],
             "per_article": 0.0,
             "tracked": tracked[len(tracked) // 2] if tracked else None,
+            "tracked_only_share": round(tracked_only / below, 4) if below else 0.0,
             "quotes": n,
             "mean_shipping": round(sum(letters) / n, 4),
             "mean_articles": round(sum(x for x, _ in points) / n, 2),
@@ -423,6 +512,123 @@ def seller_shipping_quotes(
         else:
             tracked_only.pop(row["seller"], None)
     return tracked_only
+
+
+def save_cart_run(
+        conn: sqlite3.Connection, *, shipments, lines=(), plan: dict | None = None,
+        source: str | None = None, list_path: str | None = None,
+        list_text: str | None = None, excluded_sellers=()) -> int:
+    """Store the whole cart after a fill, next to the plan it came from.
+
+    ``shipments`` are the cart's shipments (``CartShipment``-like), ``lines``
+    its articles (``CartLine``-like).  Each shipment gets the plan's goods,
+    shipping and tracked flag for that seller (``NULL`` when the seller was
+    not in the plan, e.g. already in the cart from another list).  Returns the
+    new run id.
+    """
+    planned = {order["seller"]: order for order in (plan or {}).get("sellers", ())}
+    goods = round(sum(shipment.articles_value_eur for shipment in shipments), 2)
+    shipping = round(sum(shipment.shipping_eur for shipment in shipments), 2)
+    cursor = conn.execute(
+        "INSERT INTO cart_runs(created_at, source, list_path, list_text, plan_json, "
+        "excluded_sellers, planned_goods_eur, planned_shipping_eur, planned_total_eur, "
+        "goods_eur, shipping_eur, total_eur, seller_count, article_count) "
+        "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (_now(), source, list_path, list_text,
+         json.dumps(plan, ensure_ascii=False) if plan is not None else None,
+         json.dumps(sorted(excluded_sellers), ensure_ascii=False),
+         (plan or {}).get("goods_total_eur"), (plan or {}).get("shipping_total_eur"),
+         (plan or {}).get("grand_total_eur"), goods, shipping, round(goods + shipping, 2),
+         len(shipments), sum(shipment.article_count for shipment in shipments)))
+    run_id = int(cursor.lastrowid)
+    conn.executemany(
+        "INSERT INTO cart_run_shipments(run_id, seller, seller_country, article_count, "
+        "articles_value_eur, shipping_eur, shipping_method, shipping_options, "
+        "planned_goods_eur, planned_shipping_eur, planned_tracked) "
+        "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [(run_id, shipment.seller, shipment.seller_country, shipment.article_count,
+          shipment.articles_value_eur, shipment.shipping_eur, shipment.shipping_method,
+          json.dumps(list(getattr(shipment, "shipping_options", ()) or ()), ensure_ascii=False),
+          planned[shipment.seller]["goods_total_eur"] if shipment.seller in planned else None,
+          planned[shipment.seller]["shipping_eur"] if shipment.seller in planned else None,
+          _flag(planned[shipment.seller].get("tracked")) if shipment.seller in planned else None)
+         for shipment in shipments])
+    conn.executemany(
+        "INSERT INTO cart_run_lines(run_id, seller, article_id, card, expansion, url, "
+        "amount, price_eur) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+        [(run_id, line.seller, line.article_id, line.card, line.expansion, line.url,
+          line.amount, line.price) for line in lines])
+    conn.commit()
+    return run_id
+
+
+def cart_runs(conn: sqlite3.Connection, *, source: str | None = None,
+              limit: int | None = None) -> list[dict]:
+    """Stored cart runs, newest first (only ``source``'s when given)."""
+    where, params = ("WHERE source = ?", [source]) if source else ("", [])
+    if limit:
+        params.append(limit)
+    return [dict(row) for row in conn.execute(
+        "SELECT id, created_at, source, list_path, excluded_sellers, planned_goods_eur, "
+        "planned_shipping_eur, planned_total_eur, goods_eur, shipping_eur, total_eur, "
+        f"seller_count, article_count FROM cart_runs {where} ORDER BY id DESC"
+        + (" LIMIT ?" if limit else ""), params)]
+
+
+def cart_run(conn: sqlite3.Connection, run_id: int) -> dict | None:
+    """One cart run with its ``shipments`` and ``lines``, or ``None``."""
+    row = conn.execute("SELECT * FROM cart_runs WHERE id = ?", (run_id,)).fetchone()
+    if row is None:
+        return None
+    run = dict(row)
+    run["shipments"] = [dict(r) for r in conn.execute(
+        "SELECT * FROM cart_run_shipments WHERE run_id = ? ORDER BY id", (run_id,))]
+    run["lines"] = [dict(r) for r in conn.execute(
+        "SELECT * FROM cart_run_lines WHERE run_id = ? ORDER BY seller, id", (run_id,))]
+    return run
+
+
+def shipping_history(conn: sqlite3.Connection, *, tracked_from: float = 25.0) -> dict:
+    """What every seller and country charged in the stored carts.
+
+    Reads ``shipping_quotes`` (all carts ever read).  Per country and per
+    seller: how many shipments, how many of those below ``tracked_from`` had
+    **no letter option** (tracked only), the letter and tracked prices seen and
+    the article values they were seen at.  Returns ``{"countries": {...},
+    "sellers": {...}}``, each ``{name: {"country", "shipments",
+    "tracked_only", "letter", "tracked", "values"}}`` with price lists sorted.
+    """
+    countries: dict[str, dict] = {}
+    sellers: dict[str, dict] = {}
+    for row in conn.execute(
+            "SELECT seller, seller_country, articles_value_eur, shipping_eur, "
+            "shipping_method, shipping_options FROM shipping_quotes ORDER BY observed_at, id"):
+        options = json.loads(row["shipping_options"] or "[]") or [
+            [row["shipping_method"], row["shipping_eur"]]]
+        letters = [price for name, price in options if not _tracked(name)]
+        tracked = [price for name, price in options if _tracked(name)]
+        below = row["articles_value_eur"] < tracked_from
+        for key, bucket in ((row["seller_country"] or "?", countries), (row["seller"], sellers)):
+            entry = bucket.setdefault(key, {
+                "country": row["seller_country"], "shipments": 0, "tracked_only": 0,
+                "letter": [], "tracked": [], "values": []})
+            entry["shipments"] += 1
+            entry["tracked_only"] += int(below and not letters)
+            if letters:
+                entry["letter"].append(min(letters))
+            if tracked:
+                entry["tracked"].append(min(tracked))
+            entry["values"].append(row["articles_value_eur"])
+    for bucket in (countries, sellers):
+        for entry in bucket.values():
+            for key in ("letter", "tracked", "values"):
+                entry[key].sort()
+    return {"countries": countries, "sellers": sellers}
+
+
+def quoted_sellers(conn: sqlite3.Connection) -> set[str]:
+    """Sellers with at least one stored cart quote (their own shipping is known)."""
+    return {row["seller"] for row in conn.execute("SELECT DISTINCT seller FROM shipping_quotes")}
 
 
 def seller_countries(conn: sqlite3.Connection) -> dict[str, str]:
@@ -475,11 +681,17 @@ __all__ = [
     "SCHEMA",
     "card_link_names",
     "card_scraped",
+    "cart_run",
+    "cart_runs",
     "cheapest_products",
     "connect",
+    "card_has_buyable_offers",
     "mark_listed",
     "product_card",
+    "product_has_buyable_offers",
+    "quoted_sellers",
     "save_card_link",
+    "save_cart_run",
     "price_history",
     "product_scraped",
     "save_offers",
@@ -488,6 +700,7 @@ __all__ = [
     "seller_countries",
     "seller_shipping_quotes",
     "shipping_estimates",
+    "shipping_history",
     "stats",
     "unbuyable_sellers",
     "upsert_card",

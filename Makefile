@@ -24,7 +24,7 @@ NAME = $(basename $(notdir $(LIST)))
 LIST_FLAG = $$(if grep -v '^[[:space:]]*\#' "$(LIST)" | grep -q ';'; then echo --wants-file; elif grep -qs 'cardmarket\.com/' "$(LIST)"; then echo --links-file; else echo --wants-file; fi)
 
 .DEFAULT_GOAL := help
-.PHONY: help chrome check-list scrape refresh plan cart add empty-cart cart-status test
+.PHONY: help chrome check-list scrape refresh plan cart add replan history shipping empty-cart cart-status test
 
 help:
 	@echo "Cardmarket buying workflow (LIST = wants file or links file)"
@@ -37,6 +37,9 @@ help:
 	@echo "  make refresh LIST=export/new2.txt  update prices (re-reads data older than 1 h)"
 	@echo "  make plan LIST=export/new2.txt     cheapest sellers, on top of the current cart"
 	@echo "  make cart LIST=export/new2.txt     put the plan into the cart"
+	@echo "  make replan LIST=export/new2.txt   empty the cart, plan again, fill it again"
+	@echo "  make history [ARGS=export/new2.txt] planned vs real of every cart fill"
+	@echo "  make shipping                      shipping seen per seller country"
 	@echo "  make cart-status                   what is in the cart now"
 	@echo "  make empty-cart                    empty the cart"
 	@echo "  make chrome                        start the scraper Chrome"
@@ -81,10 +84,23 @@ cart: check-list chrome
 	@[ -f $(PLANS)/$(NAME).json ] || { echo "error: no plan yet; run: make plan LIST=$(LIST)" >&2; exit 2; }
 	@mkdir -p $(CART)
 	$(RUN) scripts/cardmarket_cart.py --plan $(PLANS)/$(NAME).json --db $(DB) \
-		--chrome-cdp-url $(CDP) --allow-nonempty-cart --source $(NAME) \
+		--chrome-cdp-url $(CDP) --allow-nonempty-cart --source $(NAME) --list "$(LIST)" \
 		--output $(CART)/fill-$(NAME)-$$(date +%Y%m%d-%H%M%S).json $(ARGS)
 
 add: refresh plan cart
+
+# After a shipping surprise: the DB knows the real prices now, so plan again
+# from an empty cart. ARGS go to the wizard (e.g. --exclude-seller NeuesLeben).
+replan: check-list chrome
+	$(RUN) scripts/cardmarket_cart.py --empty-cart --db $(DB) --chrome-cdp-url $(CDP)
+	@$(MAKE) --no-print-directory plan LIST="$(LIST)" ARGS="$(ARGS)"
+	@$(MAKE) --no-print-directory cart LIST="$(LIST)" ARGS=""
+
+history:
+	@$(RUN) scripts/cart_history.py --db $(DB) $(ARGS)
+
+shipping:
+	@$(RUN) scripts/cart_history.py --db $(DB) --shipping $(ARGS)
 
 cart-status: chrome
 	@$(RUN) scripts/cardmarket_cart.py --snapshot $(CART)/current.json --chrome-cdp-url $(CDP) \

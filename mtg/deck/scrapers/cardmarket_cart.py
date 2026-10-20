@@ -347,6 +347,11 @@ class CardmarketCart(CardmarketShoppingScraper):
         """Open the shopping cart and return every article in it."""
         return parse_cart_lines(self.cart_soup())
 
+    def read_cart(self) -> tuple[list[CartShipment], list[CartLine]]:
+        """Open the shopping cart once: its shipments and its articles."""
+        soup = self.cart_soup()
+        return parse_cart(soup), parse_cart_lines(soup)
+
     def empty_cart(self, max_rounds: int = 200) -> int:
         """Remove every seller's articles from the cart; returns sellers removed.
 

@@ -29,6 +29,10 @@ Examples from the repository root::
     PYTHONPATH=. .venv/bin/python scripts/shopping_wizard.py \
         --wants-file export/new2.txt --shipping-from-db \
         --on-top-of var/output/cart_fill.json --output var/output/plan_new2.json
+
+    # the same list without two sellers (e.g. after a surprise tracked shipping)
+    PYTHONPATH=. .venv/bin/python scripts/shopping_wizard.py \
+        --wants-file export/new3.csv --shipping-from-db --exclude-seller NeuesLeben,Flotschy
 """
 
 from __future__ import annotations
@@ -91,10 +95,19 @@ def _build_parser() -> argparse.ArgumentParser:
         help="order value from which Cardmarket requires tracked shipping "
              "(default: %(default)s EUR; with --shipping-from-db)")
     parser.add_argument(
+        "--no-tracked-only-risk", action="store_true",
+        help="price a seller without own cart quotes at its country's letter price, even "
+             "where sellers often ship tracked only (default: letter and tracked weighted "
+             "by how often that country's small carts went tracked)")
+    parser.add_argument(
         "--on-top-of", type=Path, action="append", default=[], metavar="CART_FILL_JSON",
         help="plan only the extra cost on top of a filled cart: the --output of "
              "scripts/cardmarket_cart.py (repeatable). Sellers already in the cart ship "
              "for free until their order reaches --tracked-from")
+    parser.add_argument(
+        "--exclude-seller", action="append", default=[], metavar="SELLER[,SELLER...]",
+        help="never buy from these sellers (repeatable, comma-separated); sellers "
+             "already in the cart are not affected")
     parser.add_argument(
         "--output", type=Path, help="also write the plan as JSON to this path")
     parser.add_argument(
@@ -136,24 +149,32 @@ def _seller_shipping(conn, args) -> tuple[dict[str, ShippingRate], str]:
     flat = f"{args.shipping:.2f} EUR shipping each"
     if not args.shipping_from_db:
         return {}, flat
-    estimates = market_db.shipping_estimates(conn, min_quotes=args.min_quotes)
+    estimates = market_db.shipping_estimates(
+        conn, min_quotes=args.min_quotes, tracked_from=args.tracked_from)
     if not estimates:
         _log.warning("No country has %d+ cart quotes yet; using the flat %.2f EUR",
                      args.min_quotes, args.shipping)
         return {}, flat
     for country, estimate in sorted(estimates.items()):
-        _log.info("Shipping estimate %-12s %.2f + %.3f/copy EUR, tracked %s (%d quotes)",
+        _log.info("Shipping estimate %-12s %.2f + %.3f/copy EUR, tracked %s (%d quotes)%s",
                   country, estimate["base"], estimate["per_article"],
                   f"{estimate['tracked']:.2f}" if estimate["tracked"] is not None else "?",
-                  estimate["quotes"])
+                  estimate["quotes"],
+                  f", {estimate['tracked_only_share']:.0%} of small carts tracked only"
+                  if estimate["tracked_only_share"] else "")
+    quoted = market_db.quoted_sellers(conn)
     rates = {}
     for seller, country in market_db.seller_countries(conn).items():
         estimate = estimates.get(country)
         if estimate is not None:
-            rates[seller] = ShippingRate(
-                estimate["base"], estimate["per_article"],
-                estimate["tracked"] if estimate["tracked"] is not None
-                else args.tracked_shipping)
+            tracked = (estimate["tracked"] if estimate["tracked"] is not None
+                       else args.tracked_shipping)
+            base = estimate["base"]
+            # A seller never seen in a cart may ship tracked only (no letter):
+            # expect the tracked price as often as the country's sellers did.
+            if not args.no_tracked_only_risk and seller not in quoted:
+                base += estimate["tracked_only_share"] * max(tracked - base, 0.0)
+            rates[seller] = ShippingRate(base, estimate["per_article"], tracked)
     # sellers seen shipping tracked-only (no letter) pay that on every order
     for seller, price in market_db.seller_shipping_quotes(
             conn, tracked_from=args.tracked_from).items():
@@ -241,6 +262,12 @@ def main(argv: list[str] | None = None) -> int:
             demand.update(link_demand)
             offers.update(link_offers)
             names.update(link_names)
+        excluded = {seller.strip() for value in args.exclude_seller
+                    for seller in value.split(",") if seller.strip()}
+        if excluded:
+            offers = {card: [offer for offer in items if offer.seller not in excluded]
+                      for card, items in offers.items()}
+            _log.info("Leaving out %d seller(s): %s", len(excluded), ", ".join(sorted(excluded)))
         cart, in_cart = _cart_contents(args.on_top_of)
         if cart:
             _on_top_of_cart(conn, args, seller_shipping, cart)
@@ -257,8 +284,10 @@ def main(argv: list[str] | None = None) -> int:
 
     missing = [names[card] for card in demand if not offers.get(card)]
     if missing:
-        _log.warning("No offers in the DB for %d card(s): %s",
-                     len(missing), ", ".join(missing))
+        _log.warning(
+            "No buyable offers in the DB for %d card(s): %s "
+            "(re-run `just refresh` if a scrape ran while logged out)",
+            len(missing), ", ".join(missing))
 
     tracked = args.shipping_from_db and bool(seller_shipping)
     if cart and not args.shipping_from_db:
@@ -276,7 +305,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(
-            json.dumps(plan_to_dict(plan), indent=2, ensure_ascii=False) + "\n",
+            json.dumps({**plan_to_dict(plan), "excluded_sellers": sorted(excluded)},
+                       indent=2, ensure_ascii=False) + "\n",
             encoding="utf-8")
         _log.info("Wrote plan to %s", args.output)
     return 0

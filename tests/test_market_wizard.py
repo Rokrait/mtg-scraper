@@ -118,6 +118,25 @@ def test_load_offers_reads_the_latest_snapshot_in_wanted_languages(tmp_path):
     assert [offer.seller for offer in every["snakeskin veil"]] == ["JP", "EN2"]
 
 
+def test_buyable_offer_helpers_detect_a_logged_out_snapshot(tmp_path):
+    conn = market_db.connect(tmp_path / "offers.db")
+    url = "https://e.test/nix"
+    card_id = market_db.upsert_card(conn, "Nix", "nix")
+    market_db.save_offers(
+        conn, card_id=card_id, card_name="Nix", expansion="Future Sight", url=url,
+        offers=[replace(_offer("s", 1.0, "English"), buyable=False)])
+    assert not market_db.product_has_buyable_offers(conn, url)
+    assert not market_db.card_has_buyable_offers(conn, "nix")
+
+    # the next snapshot has a buyable offer, so the product/card count as usable
+    market_db.save_offers(
+        conn, card_id=card_id, card_name="Nix", expansion="Future Sight", url=url,
+        offers=[_offer("s", 1.0, "English")])
+    assert market_db.product_has_buyable_offers(conn, url)
+    assert market_db.card_has_buyable_offers(conn, "nix")
+    conn.close()
+
+
 def test_seller_shipping_rates_replace_the_flat_fee():
     # B is cheaper per card but far away (8 EUR); A ships for 1 EUR plus 0.5 per copy.
     offers = {
@@ -366,3 +385,61 @@ def test_seller_near_the_limit_is_left_out_when_tracked_would_cost_more():
     plan = ShoppingWizard({"gsz": 1, "veil": 1}, offers, {}, seller_shipping=rates).solve()
     assert sorted(order.seller for order in plan.sellers) == ["de", "fr"]
     assert round(plan.grand_total, 2) == round(19.0 + 2.55 + 0.15 + 1.4, 2)
+
+
+def test_shipping_estimates_count_small_carts_that_went_tracked(tmp_path):
+    conn = market_db.connect(tmp_path / "offers.db")
+    tracked = _Quote("neues", "Austria", 5, 6.85)
+    tracked.shipping_method = "Tracked Letter"
+    big = _Quote("big", "Austria", 60, 6.85)  # 30 EUR: tracked by the limit, not a surprise
+    big.shipping_method = "Tracked Letter"
+    market_db.save_shipping_quotes(conn, [
+        tracked, big, _Quote("a", "Austria", 3, 1.75), _Quote("b", "Austria", 4, 1.70)])
+    austria = market_db.shipping_estimates(conn)["Austria"]
+    assert austria["tracked_only_share"] == round(1 / 3, 4)
+    assert austria["base"] == 1.75 and austria["tracked"] == 6.85
+
+
+def _two_country_db(tmp_path):
+    """Erode from an unknown Austrian seller (0.50) or a German one (1.50)."""
+    conn = market_db.connect(tmp_path / "offers.db")
+    card_id = market_db.upsert_card(conn, "Erode", "erode")
+    market_db.save_offers(
+        conn, card_id=card_id, card_name="Erode", expansion="STX", url="https://e.test/erode",
+        offers=[replace(_offer("at-new", 0.5, "English"), seller_country="Austria"),
+                _offer("de", 1.5, "English")])
+    tracked = _Quote("at-old", "Austria", 2, 6.85)
+    tracked.shipping_method = "Tracked Letter"
+    market_db.save_shipping_quotes(conn, [
+        tracked, _Quote("at-other", "Austria", 3, 1.75), _Quote("de-old", "Germany", 2, 1.25)])
+    conn.close()
+    wants = tmp_path / "wants.txt"
+    wants.write_text("1 Erode\n")
+    return wants
+
+
+def test_unknown_seller_carries_the_countrys_tracked_only_risk(tmp_path):
+    import json
+    from scripts.shopping_wizard import main
+    wants = _two_country_db(tmp_path)
+    out = tmp_path / "plan.json"
+    base = ["--wants-file", str(wants), "--db", str(tmp_path / "offers.db"),
+            "--shipping-from-db", "--output", str(out)]
+    # half of Austria's small carts went tracked: 0.50 + (1.75 + 0.5 * 5.10) > 1.50 + 1.25
+    main(base)
+    assert [order["seller"] for order in json.loads(out.read_text())["sellers"]] == ["de"]
+    main(base + ["--no-tracked-only-risk"])
+    assert [order["seller"] for order in json.loads(out.read_text())["sellers"]] == ["at-new"]
+
+
+def test_excluded_sellers_are_never_planned(tmp_path):
+    import json
+    from scripts.shopping_wizard import main
+    wants = _two_country_db(tmp_path)
+    out = tmp_path / "plan.json"
+    main(["--wants-file", str(wants), "--db", str(tmp_path / "offers.db"),
+          "--no-tracked-only-risk", "--shipping-from-db", "--exclude-seller", "at-new,other",
+          "--output", str(out)])
+    plan = json.loads(out.read_text())
+    assert [order["seller"] for order in plan["sellers"]] == ["de"]
+    assert plan["excluded_sellers"] == ["at-new", "other"]

@@ -27,6 +27,18 @@ plan list *args:
 cart list *args:
     make --no-print-directory cart LIST="{{list}}" ARGS="{{args}}"
 
+# Empty the cart, plan again with the shipping just learned, fill again: `just replan export/new3.csv --exclude-seller NeuesLeben`
+replan list *args:
+    make --no-print-directory replan LIST="{{list}}" ARGS="{{args}}"
+
+# Planned vs real of every cart fill (`just history export/new3.csv` for one list, `just history --run 5` for one run)
+history *args:
+    make --no-print-directory history ARGS="{{args}}"
+
+# Shipping seen per seller country (`just shipping --sellers --country Austria`)
+shipping *args:
+    make --no-print-directory shipping ARGS="{{args}}"
+
 # What is in the Cardmarket cart right now
 cart-status:
     make --no-print-directory cart-status
