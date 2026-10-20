@@ -25,6 +25,7 @@ import re
 import time
 from dataclasses import dataclass
 from typing import Iterable
+from urllib.parse import urljoin
 
 from bs4 import BeautifulSoup
 
@@ -109,6 +110,47 @@ class CartShipment:
     total_eur: float | None = None
     # every method Cardmarket offers for this shipment: ((name, price), ...)
     shipping_options: tuple[tuple[str, float], ...] = ()
+
+
+@dataclass(frozen=True)
+class CartLine:
+    """One article in the shopping cart."""
+
+    seller: str
+    article_id: int
+    card: str | None
+    expansion: str | None
+    url: str | None
+    amount: int
+    price: float
+
+
+def parse_cart_lines(soup: BeautifulSoup) -> list[CartLine]:
+    """Every article in the cart (each shipment lists its rows twice: desktop
+    and mobile layout, so rows are de-duplicated per article id)."""
+    lines: list[CartLine] = []
+    for block in soup.select(SHIPMENT_SELECTOR):
+        seller_tag = block.select_one(".seller-name a[href*='/Users/']")
+        if seller_tag is None:
+            continue
+        seller = clean_text(seller_tag.get_text(" ", strip=True))
+        seen: set[int] = set()
+        for row in block.select("tr[data-article-id]"):
+            try:
+                article_id = int(row.get("data-article-id"))
+            except (TypeError, ValueError):
+                continue
+            if article_id in seen:
+                continue
+            seen.add(article_id)
+            link = row.select_one("a[href*='/Products/Singles/']")
+            lines.append(CartLine(
+                seller=seller, article_id=article_id,
+                card=row.get("data-name"), expansion=row.get("data-expansion-name"),
+                url=urljoin(CART_URL, link.get("href")) if link is not None else None,
+                amount=int(row.get("data-amount") or 1),
+                price=_data_float(row, "data-price") or 0.0))
+    return lines
 
 
 def _data_float(tag, name: str) -> float | None:
@@ -301,6 +343,10 @@ class CardmarketCart(CardmarketShoppingScraper):
         """Open the shopping cart and return one shipment per seller."""
         return parse_cart(self.cart_soup())
 
+    def read_lines(self) -> list[CartLine]:
+        """Open the shopping cart and return every article in it."""
+        return parse_cart_lines(self.cart_soup())
+
     def empty_cart(self, max_rounds: int = 200) -> int:
         """Remove every seller's articles from the cart; returns sellers removed.
 
@@ -446,11 +492,13 @@ __all__ = [
     "CART_URL",
     "CardmarketCart",
     "CartResult",
+    "CartLine",
     "CartShipment",
     "OfferRow",
     "PlannedArticle",
     "match_row",
     "parse_cart",
+    "parse_cart_lines",
     "pick_substitutes",
     "parse_offer_rows",
     "planned_articles",

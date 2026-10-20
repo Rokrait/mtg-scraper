@@ -89,6 +89,29 @@ def test_parse_wants_defaults_to_one_without_quantity():
     assert parse_wants("Lightning Bolt") == [WantedCard("Lightning Bolt", 1)]
 
 
+def test_parse_wants_reads_semicolon_rows_with_commas_and_optional_links():
+    link = ("https://www.cardmarket.com/en/Magic/Products/Singles/"
+            "The-Lord-of-the-Rings-Tales-of-Middle-earth/Boromir-Warden-of-the-Tower")
+    text = (
+        f"2;Boromir, Warden of the Tower;{link}\n"
+        "1;Containment Priest\n"
+        "4;Lavinia, Azorius Renegade\n"
+        "4;Nix;\n"
+    )
+    assert parse_wants(text) == [
+        WantedCard("Boromir, Warden of the Tower", 2, link),
+        WantedCard("Containment Priest", 1),
+        WantedCard("Lavinia, Azorius Renegade", 4),
+        WantedCard("Nix", 4),
+    ]
+
+
+def test_parse_wants_rejects_extra_semicolon_fields():
+    import pytest
+    with pytest.raises(ValueError, match="line 1"):
+        parse_wants("1;Nix;https://e.test/nix;extra")
+
+
 def test_builds_search_url_from_pasted_filters():
     scraper = CardmarketUserOffersScraper(USER_URL, delay=0)
     url = scraper.offers_url(scraper.sellers[0], "Vines of Vastwood")

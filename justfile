@@ -1,7 +1,8 @@
 set shell := ["bash", "-eu", "-o", "pipefail", "-c"]
 
 # Thin wrappers around the Makefile targets (run from mtg-scraper/).
-# A list is a wants file (`qty name` lines) or a Cardmarket links file.
+# A list is a wants file (`qty name` lines or `qty;name[;link]` rows) or a
+# Cardmarket links file. `scrape` fills the offers DB; `plan` runs the wizard.
 
 default:
     @just --list
@@ -18,7 +19,7 @@ scrape list *args:
 refresh list *args:
     make --no-print-directory refresh LIST="{{list}}" ARGS="{{args}}"
 
-# Cheapest sellers for a list, priced on top of what is already in the cart
+# Cheapest sellers for a list, priced on top of what is in the cart right now
 plan list *args:
     make --no-print-directory plan LIST="{{list}}" ARGS="{{args}}"
 
@@ -26,17 +27,13 @@ plan list *args:
 cart list *args:
     make --no-print-directory cart LIST="{{list}}" ARGS="{{args}}"
 
-# Which lists are in the cart
+# What is in the Cardmarket cart right now
 cart-status:
     make --no-print-directory cart-status
 
 # Empty the Cardmarket cart
 empty-cart:
     make --no-print-directory empty-cart
-
-# After buying the cart: forget its contents so the next plan starts fresh
-cart-bought:
-    make --no-print-directory cart-bought
 
 # Start the scraper Chrome (own profile, port 9222) if it is not running
 chrome:

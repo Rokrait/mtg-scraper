@@ -104,10 +104,15 @@ LANGUAGE_LABELS: tuple[tuple[str, str], ...] = (
 
 @dataclass(frozen=True)
 class WantedCard:
-    """One entry of a wants list: a card name and how many copies are needed."""
+    """One entry of a wants list: a card name and how many copies are needed.
+
+    ``link`` pins the printing to one Cardmarket product (or ``/Cards/``
+    overview for any printing); when it is ``None`` every expansion is wanted.
+    """
 
     name: str
     quantity: int = 1
+    link: str | None = None
 
 
 @dataclass(frozen=True)
@@ -147,13 +152,32 @@ def parse_wants(text: str) -> list[WantedCard]:
     """Parse a wants list such as ``"3 Vines of Vastwood\\n1 Naturalize"``.
 
     Accepts a leading quantity separated by a tab or spaces (``3<TAB>Name``);
-    when the quantity is omitted it defaults to ``1``.  Blank lines and lines
-    starting with ``#`` are ignored.
+    when the quantity is omitted it defaults to ``1``.  A line may instead be
+    semicolon-separated (``qty;name[;link]``), which allows commas in card
+    names and pins the printing with an optional Cardmarket link.  Blank lines
+    and lines starting with ``#`` are ignored.
     """
     cards: list[WantedCard] = []
-    for raw_line in text.splitlines():
+    for number, raw_line in enumerate(text.splitlines(), start=1):
         line = raw_line.strip()
         if not line or line.startswith("#"):
+            continue
+        if ";" in line:
+            fields = [field.strip() for field in line.split(";")]
+            if len(fields) > 3:
+                raise ValueError(
+                    f"line {number}: expected 'qty;name[;link]', got: {raw_line!r}")
+            if fields[0].isdigit():
+                quantity = int(fields.pop(0))
+            else:
+                quantity = 1
+            if len(fields) > 2:
+                raise ValueError(
+                    f"line {number}: expected 'qty;name[;link]', got: {raw_line!r}")
+            if not fields or not fields[0]:
+                raise ValueError(f"line {number}: missing card name: {raw_line!r}")
+            link = fields[1] if len(fields) > 1 and fields[1] else None
+            cards.append(WantedCard(fields[0], quantity, link))
             continue
         quantity = 1
         match = re.match(r"^(\d+)\s+(.+)$", line)

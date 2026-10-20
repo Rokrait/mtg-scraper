@@ -31,7 +31,10 @@ scrape of a card always reads every printing; ``--top-expansions 0`` does too.
 
 A links file needs no search: each ``/Products/Singles/<expansion>/<card>``
 link is opened directly with the buyer filters.  A ``/Cards/<card>`` link
-(any printing) is searched like a ``--wants-file`` name.
+(any printing) is searched like a ``--wants-file`` name.  The wants file may
+also use semicolon rows, ``qty;name[;link]``: a name with commas stays intact
+and a row with a link is scraped as that exact printing while a row without a
+link searches every expansion.
 
 Each scrape adds a timestamped snapshot of a product's offers; older
 snapshots are kept for price history.  Products scraped within
@@ -63,6 +66,7 @@ from mtg.deck.scrapers.cardmarket_shopping import (
     CardmarketShoppingScraper,
     WantedLink,
     parse_links,
+    split_wants,
 )
 from mtg.deck.scrapers.cardmarket_user_offers import WantedCard, normalize_card_name, parse_wants
 
@@ -71,7 +75,10 @@ _log = logging.getLogger(__name__)
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--wants-file", type=Path, help="wants file with 'qty name' lines")
+    parser.add_argument(
+        "--wants-file", type=Path,
+        help="wants file with 'qty name' lines or 'qty;name[;link]' rows (a row without "
+             "a link searches every expansion)")
     parser.add_argument(
         "--links-file", type=Path,
         help="file with one Cardmarket card link per line (exact printings; a repeated "
@@ -159,21 +166,39 @@ def _parse_filters(values: list[str]) -> list[tuple[str, str]]:
     return filters
 
 
-def _load_wants(args: argparse.Namespace) -> list[WantedCard]:
+def _load_wants(args: argparse.Namespace) -> tuple[list[WantedCard], list[WantedLink]]:
+    """Read name wants and exact-printing links from the wants file and --card."""
     cards: list[WantedCard] = [WantedCard(name, 1) for name in args.card if name.strip()]
     if args.wants_file:
-        cards = parse_wants(args.wants_file.read_text(encoding="utf-8")) + cards
+        try:
+            cards = parse_wants(args.wants_file.read_text(encoding="utf-8")) + cards
+        except ValueError as error:
+            raise SystemExit(f"error: {args.wants_file}: {error}") from None
+    try:
+        wants, links = split_wants(cards)
+    except ValueError as error:
+        raise SystemExit(f"error: {args.wants_file or 'wants'}: {error}") from None
     # de-duplicate by normalized name so the same card is not scraped twice
     seen: set[str] = set()
     unique: list[WantedCard] = []
-    for card in cards:
+    for card in wants:
         key = normalize_card_name(card.name)
         if key and key not in seen:
             seen.add(key)
             unique.append(card)
     if args.max_cards:
         unique = unique[:args.max_cards]
-    return unique
+        links = links[:args.max_cards]
+    return unique, links
+
+
+def _merge_links(*groups: list[WantedLink]) -> list[WantedLink]:
+    """Combine link lists, adding the copies of a repeated link."""
+    quantities: dict[str, int] = {}
+    for group in groups:
+        for link in group:
+            quantities[link.url] = quantities.get(link.url, 0) + link.quantity
+    return [WantedLink(url, quantity) for url, quantity in quantities.items()]
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -189,15 +214,15 @@ def main(argv: list[str] | None = None) -> int:
         reset_chrome_profile(args.chrome_user_data_dir)
         return 0
 
-    wants = _load_wants(args)
-    links: list[WantedLink] = []
+    wants, links = _load_wants(args)
     if args.links_file:
         try:
-            links = parse_links(args.links_file.read_text(encoding="utf-8"))
+            file_links = parse_links(args.links_file.read_text(encoding="utf-8"))
         except ValueError as error:
             raise SystemExit(f"error: {args.links_file}: {error}") from None
         if args.max_cards:
-            links = links[:args.max_cards]
+            file_links = file_links[:args.max_cards]
+        links = _merge_links(links, file_links)
     if not wants and not links:
         raise SystemExit("error: pass --wants-file, --links-file and/or --card")
 

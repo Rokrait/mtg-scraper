@@ -52,7 +52,11 @@ from typing import Iterable
 
 from mtg.deck import market_db
 from mtg.deck.scrapers.cardmarket_shopping import WantedLink
-from mtg.deck.scrapers.cardmarket_user_offers import normalize_card_name, parse_wants
+from mtg.deck.scrapers.cardmarket_user_offers import (
+    WantedCard,
+    normalize_card_name,
+    parse_wants,
+)
 
 _log = logging.getLogger(__name__)
 
@@ -126,17 +130,22 @@ class Plan:
     uncovered: dict[str, int] = field(default_factory=dict)
 
 
-def load_demand(wants_text: str) -> tuple[dict[str, int], dict[str, str]]:
+def demand_from_cards(cards: Iterable[WantedCard]) -> tuple[dict[str, int], dict[str, str]]:
     """Return ``({normalized_name: quantity}, {normalized_name: display_name})``."""
     demand: dict[str, int] = {}
     names: dict[str, str] = {}
-    for wanted in parse_wants(wants_text):
+    for wanted in cards:
         key = normalize_card_name(wanted.name)
         if not key:
             continue
         demand[key] = demand.get(key, 0) + wanted.quantity
         names.setdefault(key, wanted.name)
     return demand, names
+
+
+def load_demand(wants_text: str) -> tuple[dict[str, int], dict[str, str]]:
+    """Return ``({normalized_name: quantity}, {normalized_name: display_name})``."""
+    return demand_from_cards(parse_wants(wants_text))
 
 
 def load_offers(
@@ -760,6 +769,7 @@ __all__ = [
     "SellerOrder",
     "ShippingRate",
     "ShoppingWizard",
+    "demand_from_cards",
     "load_demand",
     "load_link_wants",
     "load_offers",

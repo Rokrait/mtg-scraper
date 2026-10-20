@@ -31,6 +31,9 @@ Examples from the repository root::
     # only empty the cart
     PYTHONPATH=. .venv/bin/python scripts/cardmarket_cart.py --empty-cart
 
+    # what is in the cart right now, for shopping_wizard.py --on-top-of
+    PYTHONPATH=. .venv/bin/python scripts/cardmarket_cart.py --snapshot var/output/cart.json
+
 The cart needs a login: use the same logged-in Chrome as the offers scrape
 (``--launch-chrome`` reuses a running debug Chrome on port 9222).
 """
@@ -73,6 +76,10 @@ def _build_parser() -> argparse.ArgumentParser:
         help="empty the whole cart after the shipping quotes are stored")
     parser.add_argument(
         "--empty-cart", action="store_true", help="only empty the cart, nothing else")
+    parser.add_argument(
+        "--snapshot", type=Path, metavar="JSON",
+        help="only read what is in the cart now and write it as JSON (the format of "
+             "--output, for shopping_wizard.py --on-top-of); nothing is changed or stored")
     parser.add_argument(
         "--allow-nonempty-cart", action="store_true",
         help="add even if the cart already has articles (their shipments would be "
@@ -147,6 +154,21 @@ def main(argv: list[str] | None = None) -> int:
         launch_chrome=args.launch_chrome,
         chrome_user_data_dir=args.chrome_user_data_dir)
     try:
+        if args.snapshot:
+            lines = cart.read_lines()
+            args.snapshot.parent.mkdir(parents=True, exist_ok=True)
+            args.snapshot.write_text(json.dumps(
+                [{"seller": line.seller, "card": line.card, "url": line.url,
+                  "quantity": line.amount, "unit_price": line.price,
+                  "article_id": line.article_id, "expansion": line.expansion,
+                  "status": "in_cart", "added": line.amount,
+                  "row_article_id": line.article_id, "price_now": line.price,
+                  "seller_now": line.seller} for line in lines],
+                indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            sellers = {line.seller for line in lines}
+            print(f"Cart: {len(sellers)} seller(s), {sum(l.amount for l in lines)} article(s), "
+                  f"{sum(l.amount * l.price for l in lines):.2f} EUR of cards -> {args.snapshot}")
+            return 0
         if args.empty_cart:
             removed = cart.empty_cart()
             _log.info("Cart emptied (%d seller(s) removed)", removed)

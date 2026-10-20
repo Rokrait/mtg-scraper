@@ -133,3 +133,16 @@ def test_substitutes_prefer_cart_sellers_and_respect_limits():
     picks = pick_substitutes(rows, article, 2, set(), {"planned", "incart"}, {"incart": 24.0},
                              new_seller_cost=1.5)
     assert [(row.seller, copies) for row, copies in picks] == [("new", 2)]
+
+
+def test_parse_cart_lines_dedupes_desktop_and_mobile_rows():
+    from mtg.deck.scrapers.cardmarket_cart import CartLine, parse_cart_lines
+    row = ('<tr data-article-id="376108610" data-amount="2" data-price="0.03" '
+           'data-name="Naturalize" data-expansion-name="Core 2019"><td class="name">'
+           '<a href="/en/Magic/Products/Singles/Core-2019/Naturalize">Naturalize</a></td></tr>')
+    html = CART_HTML.replace('<div class="d-lg-none">', f"<table>{row}</table><div class=\"d-lg-none\"><table>{row}</table>")
+    assert parse_cart_lines(BeautifulSoup(html, "lxml")) == [CartLine(
+        seller="HELIXCARDSTORE", article_id=376108610, card="Naturalize",
+        expansion="Core 2019",
+        url="https://www.cardmarket.com/en/Magic/Products/Singles/Core-2019/Naturalize",
+        amount=2, price=0.03)]

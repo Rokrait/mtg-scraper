@@ -308,6 +308,31 @@ def test_unchanged_shipments_are_not_stored_twice(tmp_path):
     assert market_db.save_shipping_quotes(conn, again, skip_unchanged=True) == 1
 
 
+def test_wants_file_mixes_names_and_exact_printing_links(tmp_path):
+    import json
+    from scripts.shopping_wizard import main
+
+    conn = market_db.connect(tmp_path / "offers.db")
+    nix_url = "https://www.cardmarket.com/en/Magic/Products/Singles/Future-Sight/Nix"
+    nix_id = market_db.upsert_card(conn, "Nix", "nix")
+    market_db.save_offers(conn, card_id=nix_id, card_name="Nix", expansion="Future Sight",
+                          url=nix_url, offers=[_offer("exact", 1.0, "English")])
+    erode_id = market_db.upsert_card(conn, "Erode", "erode")
+    market_db.save_offers(conn, card_id=erode_id, card_name="Erode", expansion="Strixhaven",
+                          url="https://e.test/erode", offers=[_offer("any", 2.0, "English")])
+    conn.close()
+
+    wants = tmp_path / "wants.csv"
+    wants.write_text(f"1;Nix;{nix_url}\n1;Erode\n")
+    out = tmp_path / "plan.json"
+    main(["--wants-file", str(wants), "--db", str(tmp_path / "offers.db"),
+          "--output", str(out)])
+    plan = json.loads(out.read_text())
+    items = [item for order in plan["sellers"] for item in order["items"]]
+    assert {(item["card"], item["quantity"]) for item in items} == {("Nix", 1), ("Erode", 1)}
+    assert {item["url"] for item in items} == {nix_url, "https://e.test/erode"}
+
+
 def test_on_top_of_cart_sellers_ship_free_until_the_limit(tmp_path):
     import json
     from scripts.shopping_wizard import main

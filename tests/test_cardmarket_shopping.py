@@ -12,7 +12,9 @@ from mtg.deck.scrapers.cardmarket_shopping import (
     parse_product_header,
     parse_singles_offers,
     search_name,
+    split_wants,
 )
+from mtg.deck.scrapers.cardmarket_user_offers import WantedCard
 
 SEARCH_HTML = """
 <div class="row">
@@ -182,6 +184,17 @@ https://www.cardmarket.com/en/Magic/Products/Singles/The-Hobbit/Wood-Elves?langu
     assert links[2].slug_name == "Gauntlets of Light"
     with pytest.raises(ValueError, match="line 1"):
         parse_links("Adarkar Wastes")
+
+
+def test_split_wants_keeps_names_and_accumulates_exact_printing_links():
+    nix = "https://www.cardmarket.com/en/Magic/Products/Singles/Future-Sight/Nix"
+    names, links = split_wants([
+        WantedCard("Lavinia, Azorius Renegade", 4),
+        WantedCard("Nix", 2, f"{nix}?language=1"),
+        WantedCard("Nix", 1, nix),
+    ])
+    assert names == [WantedCard("Lavinia, Azorius Renegade", 4)]
+    assert links == [WantedLink(nix, 3)]
 
 
 def test_parse_product_header_splits_name_and_expansion():

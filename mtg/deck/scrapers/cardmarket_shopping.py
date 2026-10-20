@@ -155,6 +155,26 @@ def parse_links(text: str) -> list[WantedLink]:
     return [WantedLink(url, quantity) for url, quantity in quantities.items()]
 
 
+def split_wants(cards: Iterable[WantedCard]) -> tuple[list[WantedCard], list[WantedLink]]:
+    """Split parsed wants rows into name searches and exact-printing links.
+
+    A row with a ``link`` becomes a :class:`WantedLink` and buys only that
+    printing (repeated links add copies); a row without one keeps its name and
+    is searched across every expansion.
+    """
+    names: list[WantedCard] = []
+    quantities: dict[str, int] = {}
+    for card in cards:
+        if card.link:
+            url = canonical_link(card.link)
+            if url is None:
+                raise ValueError(f"not a Cardmarket card link: {card.link!r}")
+            quantities[url] = quantities.get(url, 0) + card.quantity
+        else:
+            names.append(card)
+    return names, [WantedLink(url, quantity) for url, quantity in quantities.items()]
+
+
 def parse_product_header(soup: BeautifulSoup) -> tuple[str | None, str | None]:
     """``(card name, expansion)`` from a product page's ``<h1>``.
 
@@ -605,6 +625,7 @@ __all__ = [
     "canonical_link",
     "offer_buyable",
     "parse_links",
+    "split_wants",
     "parse_product_header",
     "Product",
     "SinglesOffer",

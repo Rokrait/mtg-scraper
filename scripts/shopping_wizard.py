@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Shopping Wizard: choose the cheapest set of Cardmarket sellers for a wants list.
 
-Reads a wants list (``qty name``) and the offers DB built by
+Reads a wants list (``qty name``, or ``qty;name[;link]`` rows where a row with
+a link buys only that exact printing) and the offers DB built by
 ``scripts/scrape_cardmarket_offers.py``, then finds the buy plan that minimises
 
     sum(card price x quantity) + shipping x (number of distinct sellers)
@@ -39,14 +40,15 @@ from dataclasses import replace
 from pathlib import Path
 
 from mtg.deck import market_db
-from mtg.deck.scrapers.cardmarket_shopping import parse_links
+from mtg.deck.scrapers.cardmarket_shopping import parse_links, split_wants
+from mtg.deck.scrapers.cardmarket_user_offers import parse_wants
 from mtg.deck.market_wizard import (
     DEFAULT_LANGUAGES,
     DEFAULT_SHIPPING,
     DEFAULT_TRACKED_FROM,
     ShippingRate,
     ShoppingWizard,
-    load_demand,
+    demand_from_cards,
     load_link_wants,
     load_offers,
     plan_to_dict,
@@ -58,7 +60,10 @@ _log = logging.getLogger(__name__)
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group(required=True)
-    source.add_argument("--wants-file", type=Path, help="wants file with 'qty name' lines")
+    source.add_argument(
+        "--wants-file", type=Path,
+        help="wants file with 'qty name' lines or 'qty;name[;link]' rows (a row without "
+             "a link buys any printing)")
     source.add_argument(
         "--links-file", type=Path,
         help="one Cardmarket card link per line: buy exactly that printing (a repeated "
@@ -206,7 +211,6 @@ def main(argv: list[str] | None = None) -> int:
             "Run scripts/scrape_cardmarket_offers.py first.")
 
     text = wants_path.read_text(encoding="utf-8")
-    links = None
     if args.links_file:
         try:
             links = parse_links(text)
@@ -214,9 +218,15 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit(f"error: {wants_path}: {error}") from None
         if not links:
             raise SystemExit("error: the links file has no links")
+        demand, names = {}, {}
     else:
-        demand, names = load_demand(text)
-        if not demand:
+        try:
+            cards = parse_wants(text)
+            plain, links = split_wants(cards)
+        except ValueError as error:
+            raise SystemExit(f"error: {wants_path}: {error}") from None
+        demand, names = demand_from_cards(plain)
+        if not demand and not links:
             raise SystemExit("error: the wants file has no cards")
 
     languages = None if args.languages.strip().lower() == "any" else [
@@ -224,10 +234,13 @@ def main(argv: list[str] | None = None) -> int:
     conn = market_db.connect(args.db)
     try:
         seller_shipping, shipping_note = _seller_shipping(conn, args)
-        if links is not None:
-            demand, offers, names = load_link_wants(conn, links, languages=languages)
-        else:
-            offers = load_offers(conn, demand, languages=languages)
+        offers = load_offers(conn, demand, languages=languages) if demand else {}
+        if links:
+            link_demand, link_offers, link_names = load_link_wants(
+                conn, links, languages=languages)
+            demand.update(link_demand)
+            offers.update(link_offers)
+            names.update(link_names)
         cart, in_cart = _cart_contents(args.on_top_of)
         if cart:
             _on_top_of_cart(conn, args, seller_shipping, cart)
