@@ -20,7 +20,8 @@ step.
 A wants list can also be a list of Cardmarket links (``parse_links``): a
 ``/Products/Singles/<expansion>/<card>`` link is that exact printing and is
 scraped directly (no search), a ``/Cards/<card>`` link means any printing.  A
-repeated link means one more copy.
+repeated link means one more copy; ``url1|url2`` groups alternative printings
+whose copies may be split between them in any mix.
 """
 
 from __future__ import annotations
@@ -110,14 +111,30 @@ class SinglesOffer:
 
 @dataclass(frozen=True)
 class WantedLink:
-    """A wanted Cardmarket link (canonical ``/en/`` URL, no query) and copies."""
+    """Wanted Cardmarket link(s) (canonical ``/en/`` URLs, no query) and copies.
+
+    ``alternatives`` holds further exact printings; the copies may be bought
+    from any of them, in any mix.
+    """
 
     url: str
     quantity: int
+    alternatives: tuple[str, ...] = ()
+
+    @property
+    def urls(self) -> tuple[str, ...]:
+        return (self.url, *self.alternatives)
+
+    @property
+    def key(self) -> str:
+        """Stable demand key: the URL alone, or all URLs of a printing group."""
+        if not self.alternatives:
+            return self.url
+        return "|".join(sorted(self.urls))
 
     @property
     def is_product(self) -> bool:
-        """``True`` for an exact printing, ``False`` for a ``/Cards/`` link."""
+        """``True`` for exact printings, ``False`` for a ``/Cards/`` link."""
         return "/Products/Singles/" in self.url
 
     @property
@@ -132,47 +149,81 @@ def canonical_link(url: str) -> str | None:
     return f"{SITE_URL}/{match.group('path')}" if match else None
 
 
+def _canonical_links(values: Iterable[str], where: str = "") -> list[str]:
+    """Canonical URLs of one row; ``|`` separates alternative printings."""
+    urls: list[str] = []
+    for value in values:
+        for part in value.split("|"):
+            part = part.strip()
+            if not part:
+                continue
+            url = canonical_link(part)
+            if url is None:
+                raise ValueError(f"{where}not a Cardmarket card link: {part!r}")
+            if url not in urls:
+                urls.append(url)
+    if not urls:
+        raise ValueError(f"{where}missing Cardmarket link")
+    if len(urls) > 1 and any("/Products/Singles/" not in url for url in urls):
+        raise ValueError(
+            f"{where}alternative printings must be exact Cardmarket product links")
+    return urls
+
+
 def parse_links(text: str) -> list[WantedLink]:
     """Parse one Cardmarket link per line; a repeated link is one more copy.
 
-    ``2 <url>`` / ``2x <url>`` also set the copies.  Blank lines and lines
+    ``2 <url>`` / ``2x <url>`` also set the copies.  ``url1|url2`` on one line
+    means either exact printing may cover the copies.  Blank lines and lines
     starting with ``#`` are ignored; other lines raise ``ValueError``.  The
     order of first appearance is kept.
     """
-    quantities: dict[str, int] = {}
+    quantities: dict[tuple[str, ...], int] = {}
+    representatives: dict[tuple[str, ...], tuple[str, ...]] = {}
+    order: list[tuple[str, ...]] = []
     for number, raw_line in enumerate(text.splitlines(), start=1):
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
         quantity = 1
-        match = re.match(r"^(\d+)\s*x?\s+(\S+)$", line, re.IGNORECASE)
+        match = re.match(r"^(\d+)\s*x?\s+(.+)$", line, re.IGNORECASE)
         if match:
-            quantity, line = int(match.group(1)), match.group(2)
-        url = canonical_link(line)
-        if url is None:
-            raise ValueError(f"line {number}: not a Cardmarket card link: {raw_line!r}")
-        quantities[url] = quantities.get(url, 0) + quantity
-    return [WantedLink(url, quantity) for url, quantity in quantities.items()]
+            quantity, line = int(match.group(1)), match.group(2).strip()
+        urls = tuple(_canonical_links([line], f"line {number}: "))
+        key = tuple(sorted(urls))
+        if key not in quantities:
+            order.append(key)
+            representatives[key] = urls
+            quantities[key] = 0
+        quantities[key] += quantity
+    return [WantedLink(representatives[key][0], quantities[key], representatives[key][1:])
+            for key in order]
 
 
 def split_wants(cards: Iterable[WantedCard]) -> tuple[list[WantedCard], list[WantedLink]]:
     """Split parsed wants rows into name searches and exact-printing links.
 
-    A row with a ``link`` becomes a :class:`WantedLink` and buys only that
-    printing (repeated links add copies); a row without one keeps its name and
-    is searched across every expansion.
+    A row with links becomes a :class:`WantedLink` and buys only those
+    printings, in any mix (repeated rows add copies); a row without one keeps
+    its name and is searched across every expansion.
     """
     names: list[WantedCard] = []
-    quantities: dict[str, int] = {}
+    quantities: dict[tuple[str, ...], int] = {}
+    representatives: dict[tuple[str, ...], tuple[str, ...]] = {}
+    order: list[tuple[str, ...]] = []
     for card in cards:
-        if card.link:
-            url = canonical_link(card.link)
-            if url is None:
-                raise ValueError(f"not a Cardmarket card link: {card.link!r}")
-            quantities[url] = quantities.get(url, 0) + card.quantity
+        if card.links:
+            urls = tuple(_canonical_links(card.links, f"{card.name!r}: "))
+            key = tuple(sorted(urls))
+            if key not in quantities:
+                order.append(key)
+                representatives[key] = urls
+                quantities[key] = 0
+            quantities[key] += card.quantity
         else:
             names.append(card)
-    return names, [WantedLink(url, quantity) for url, quantity in quantities.items()]
+    return names, [WantedLink(representatives[key][0], quantities[key], representatives[key][1:])
+                   for key in order]
 
 
 def parse_product_header(soup: BeautifulSoup) -> tuple[str | None, str | None]:

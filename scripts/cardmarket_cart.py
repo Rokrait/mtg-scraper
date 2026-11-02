@@ -65,7 +65,7 @@ from mtg.deck.scrapers.cardmarket_cart import (
     planned_articles,
 )
 from mtg.deck.scrapers.cardmarket_shopping import parse_links, split_wants
-from mtg.deck.scrapers.cardmarket_user_offers import parse_wants
+from mtg.deck.scrapers.cardmarket_user_offers import load_wants_file, parse_wants
 
 _log = logging.getLogger(__name__)
 
@@ -213,6 +213,8 @@ def _report_surprises(surprises, list_path: Path | None) -> None:
 def _read_list(path: Path):
     """``(name rows, link rows)`` of a wants or links file (kind as in the Makefile)."""
     text = path.read_text(encoding="utf-8")
+    if path.suffix.lower() == ".json":
+        return split_wants(load_wants_file(path))
     rows = [line for line in text.splitlines() if not line.lstrip().startswith("#")]
     if not any(";" in line for line in rows) and "cardmarket.com/" in text:
         return [], parse_links(text)

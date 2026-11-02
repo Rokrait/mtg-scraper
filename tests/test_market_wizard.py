@@ -228,6 +228,34 @@ def test_load_link_wants_keeps_exact_printings_apart(tmp_path):
     assert plan.goods_total == 2 * 1.0 + 2.0 + 0.3
 
 
+def test_load_link_wants_pools_alternative_printings(tmp_path):
+    conn = market_db.connect(tmp_path / "offers.db")
+    base = "https://www.cardmarket.com/en/Magic/Products/Singles/Mystical-Archive"
+    v1, v2, v3 = (f"{base}/Snakeskin-Veil-V1", f"{base}/Snakeskin-Veil-V2",
+                  f"{base}/Snakeskin-Veil-V3")
+    card_id = market_db.upsert_card(conn, "Snakeskin Veil", "snakeskin veil")
+    market_db.save_offers(conn, card_id=card_id, card_name="Snakeskin Veil",
+                          expansion="Mystical Archive", url=v1,
+                          offers=[_offer("A", 1.0, "English")])
+    market_db.save_offers(conn, card_id=card_id, card_name="Snakeskin Veil",
+                          expansion="Mystical Archive", url=v2,
+                          offers=[_offer("A", 0.01, "English")])
+    market_db.save_offers(conn, card_id=card_id, card_name="Snakeskin Veil",
+                          expansion="Mystical Archive", url=v3,
+                          offers=[replace(_offer("A", 0.5, "English"), quantity=3)])
+
+    links = parse_links(f"4 {v1}|{v3}\n")
+    demand, offers, names = load_link_wants(conn, links)
+    key = links[0].key
+    assert demand == {key: 4}
+    assert sorted(offer.url for offer in offers[key]) == [v1, v3]
+    assert names[key] == "Snakeskin Veil"
+    plan = ShoppingWizard(demand, offers, names).solve()
+    assert plan.goods_total == 3 * 0.5 + 1.0
+    assert plan.uncovered == {}
+    conn.close()
+
+
 def test_unbuyable_sellers_are_skipped(tmp_path):
     conn = market_db.connect(tmp_path / "offers.db")
     card_id = market_db.upsert_card(conn, "Vengeant Earth", "vengeant earth")

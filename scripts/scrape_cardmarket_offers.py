@@ -34,7 +34,9 @@ link is opened directly with the buyer filters.  A ``/Cards/<card>`` link
 (any printing) is searched like a ``--wants-file`` name.  The wants file may
 also use semicolon rows, ``qty;name[;link]``: a name with commas stays intact
 and a row with a link is scraped as that exact printing while a row without a
-link searches every expansion.
+link searches every expansion.  A ``.json`` wants file may list several
+``printings`` per card; all of them are scraped as alternatives for the same
+copies.
 
 Each scrape adds a timestamped snapshot of a product's offers; older
 snapshots are kept for price history.  Products scraped within
@@ -68,7 +70,11 @@ from mtg.deck.scrapers.cardmarket_shopping import (
     parse_links,
     split_wants,
 )
-from mtg.deck.scrapers.cardmarket_user_offers import WantedCard, normalize_card_name, parse_wants
+from mtg.deck.scrapers.cardmarket_user_offers import (
+    WantedCard,
+    load_wants_file,
+    normalize_card_name,
+)
 
 _log = logging.getLogger(__name__)
 
@@ -77,8 +83,9 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--wants-file", type=Path,
-        help="wants file with 'qty name' lines or 'qty;name[;link]' rows (a row without "
-             "a link searches every expansion)")
+        help="wants file with 'qty name' lines, 'qty;name[;link]' rows, or a .json "
+             "list with alternative 'printings' (a row without links searches every "
+             "expansion)")
     parser.add_argument(
         "--links-file", type=Path,
         help="file with one Cardmarket card link per line (exact printings; a repeated "
@@ -171,7 +178,7 @@ def _load_wants(args: argparse.Namespace) -> tuple[list[WantedCard], list[Wanted
     cards: list[WantedCard] = [WantedCard(name, 1) for name in args.card if name.strip()]
     if args.wants_file:
         try:
-            cards = parse_wants(args.wants_file.read_text(encoding="utf-8")) + cards
+            cards = load_wants_file(args.wants_file) + cards
         except ValueError as error:
             raise SystemExit(f"error: {args.wants_file}: {error}") from None
     try:
@@ -375,18 +382,20 @@ def _scrape_links(scraper, conn, links, sink, product_filter) -> dict:
     products = [link for link in links if link.is_product]
     reports: list[dict] = []
     for index, link in enumerate(products, start=1):
-        if not product_filter(Product(link.slug_name, "", link.url)):
-            _log.info("Link %d/%d: skipping fresh product %s", index, len(products), link.url)
-            continue
-        product, offers = scraper.scrape_product_link(link.url)
-        # a product already stored under a searched card name stays with it
-        sink(product, offers, card_id=market_db.product_card(conn, product.url))
-        _log.info("Link %d/%d: %s [%s] — %d offer(s), want %d",
-                  index, len(products), product.card_name, product.expansion,
-                  len(offers), link.quantity)
-        reports.append({"url": link.url, "card": product.card_name,
-                        "expansion": product.expansion, "wanted": link.quantity,
-                        "offer_count": len(offers)})
+        for url in link.urls:
+            if not product_filter(Product(link.slug_name, "", url)):
+                _log.info("Link %d/%d: skipping fresh product %s",
+                          index, len(products), url)
+                continue
+            product, offers = scraper.scrape_product_link(url)
+            # a product already stored under a searched card name stays with it
+            sink(product, offers, card_id=market_db.product_card(conn, product.url))
+            _log.info("Link %d/%d: %s [%s] — %d offer(s), want %d",
+                      index, len(products), product.card_name, product.expansion,
+                      len(offers), link.quantity)
+            reports.append({"url": url, "card": product.card_name,
+                            "expansion": product.expansion, "wanted": link.quantity,
+                            "group": list(link.urls), "offer_count": len(offers)})
 
     resolved = market_db.card_link_names(conn)
     any_printing: list[WantedCard] = []

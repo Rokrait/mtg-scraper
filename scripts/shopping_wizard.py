@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Shopping Wizard: choose the cheapest set of Cardmarket sellers for a wants list.
 
-Reads a wants list (``qty name``, or ``qty;name[;link]`` rows where a row with
-a link buys only that exact printing) and the offers DB built by
+Reads a wants list (``qty name``, ``qty;name[;link]`` rows, or a JSON list whose
+``printings`` may name alternative exact printings for the same copies) and the
+offers DB built by
 ``scripts/scrape_cardmarket_offers.py``, then finds the buy plan that minimises
 
     sum(card price x quantity) + shipping x (number of distinct sellers)
@@ -45,7 +46,7 @@ from pathlib import Path
 
 from mtg.deck import market_db
 from mtg.deck.scrapers.cardmarket_shopping import parse_links, split_wants
-from mtg.deck.scrapers.cardmarket_user_offers import parse_wants
+from mtg.deck.scrapers.cardmarket_user_offers import load_wants_file
 from mtg.deck.market_wizard import (
     DEFAULT_LANGUAGES,
     DEFAULT_SHIPPING,
@@ -66,8 +67,8 @@ def _build_parser() -> argparse.ArgumentParser:
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument(
         "--wants-file", type=Path,
-        help="wants file with 'qty name' lines or 'qty;name[;link]' rows (a row without "
-             "a link buys any printing)")
+        help="wants file with 'qty name' lines, 'qty;name[;link]' rows, or a .json "
+             "list with alternative 'printings' (a row without links buys any printing)")
     source.add_argument(
         "--links-file", type=Path,
         help="one Cardmarket card link per line: buy exactly that printing (a repeated "
@@ -248,7 +249,7 @@ def main(argv: list[str] | None = None) -> int:
         demand, names = {}, {}
     else:
         try:
-            cards = parse_wants(text)
+            cards = load_wants_file(wants_path)
             plain, links = split_wants(cards)
         except ValueError as error:
             raise SystemExit(f"error: {wants_path}: {error}") from None

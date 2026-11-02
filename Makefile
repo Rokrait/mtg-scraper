@@ -20,8 +20,8 @@ CHROME_PROFILE ?= $(CURDIR)/var/cardmarket-chrome-profile
 CDP := http://127.0.0.1:$(CDP_PORT)
 
 NAME = $(basename $(notdir $(LIST)))
-# Semicolon rows are wants files (they may contain links); pure links use --links-file.
-LIST_FLAG = $$(if grep -v '^[[:space:]]*\#' "$(LIST)" | grep -q ';'; then echo --wants-file; elif grep -qs 'cardmarket\.com/' "$(LIST)"; then echo --links-file; else echo --wants-file; fi)
+# JSON and semicolon rows are wants lists; pure links use --links-file.
+LIST_FLAG = $$(if [ "$(suffix $(LIST))" = ".json" ]; then echo --wants-file; elif grep -v '^[[:space:]]*\#' "$(LIST)" | grep -q ';'; then echo --wants-file; elif grep -qs 'cardmarket\.com/' "$(LIST)"; then echo --links-file; else echo --wants-file; fi)
 
 .DEFAULT_GOAL := help
 .PHONY: help chrome check-list scrape refresh plan cart add best replan history shipping empty-cart cart-status test

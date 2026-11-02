@@ -25,6 +25,32 @@ prefix also works); a repeated link is one more copy:
 https://www.cardmarket.com/en/Magic/Cards/Gauntlets-of-Light
 ```
 
+A **JSON wants file** (`.json`) can group alternative printings into one
+demand. The wanted copies may be bought from any of the listed printings, in
+any mix:
+
+```json
+{
+  "cards": [
+    {
+      "name": "Snakeskin Veil",
+      "quantity": 4,
+      "printings": [
+        "https://www.cardmarket.com/en/Magic/Products/Singles/Mystical-Archive/Snakeskin-Veil-V1",
+        "https://www.cardmarket.com/en/Magic/Products/Singles/Mystical-Archive/Snakeskin-Veil-V3"
+      ]
+    },
+    {"name": "Nix", "quantity": 4}
+  ]
+}
+```
+
+`quantity` defaults to `1`. Without `printings` the card is searched across
+every expansion, like a `qty name` row; one URL pins one exact printing, and
+several URLs form the alternative group. A top-level list is also accepted.
+The same `|` separator works in a semicolon row or links file:
+`4;Snakeskin Veil;url-V1|url-V3`.
+
 ## Cardmarket preconstructed-product availability
 
 [`scripts/scrape_cardmarket_precons.py`](../scripts/scrape_cardmarket_precons.py)

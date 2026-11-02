@@ -223,6 +223,17 @@ def test_list_check_ignores_the_version_suffix_of_alternative_printings():
                    _line(NIX, 1, card="Void Mirror", article_id=2)], text) == []
 
 
+def test_list_check_accepts_any_mix_of_alternative_printings():
+    v1 = "https://www.cardmarket.com/en/Magic/Products/Singles/Mystical-Archive/Snakeskin-Veil-V1"
+    v3 = "https://www.cardmarket.com/en/Magic/Products/Singles/Mystical-Archive/Snakeskin-Veil-V3"
+    text = f"4;Snakeskin Veil;{v1}|{v3}\n"
+    assert _check([_line(v1, 3, card="Snakeskin Veil (V.1)"),
+                   _line(v3, 1, card="Snakeskin Veil (V.3)", article_id=2)], text) == []
+    problems = _check([_line(v1, 2, card="Snakeskin Veil (V.1)"),
+                       _line(v3, 1, card="Snakeskin Veil (V.3)", article_id=2)], text)
+    assert [(p["wanted"], p["in_cart"]) for p in problems] == [(4, 3)]
+
+
 def test_list_check_lets_extra_copies_of_a_pinned_printing_cover_a_name_row():
     text = f"1;Nix;{NIX}\n2;Nix\n"
     assert _check([_line(NIX, 3, card="Nix")], text) == []
@@ -264,3 +275,10 @@ def test_read_list_detects_links_files(tmp_path):
     wants.write_text(WANTS)
     names, wanted = _read_list(wants)
     assert [card.name for card in names] == ["Nix"] and len(wanted) == 2
+    json_list = tmp_path / "wants.json"
+    json_list.write_text(
+        '{"cards": [{"name": "Snakeskin Veil", "quantity": 4, "printings": '
+        f'["{CORE}", "{MB2}"]}}, {{"name": "Nix", "quantity": 4}}]}}')
+    names, wanted = _read_list(json_list)
+    assert [card.name for card in names] == ["Nix"]
+    assert [(link.quantity, link.urls) for link in wanted] == [(4, (CORE, MB2))]

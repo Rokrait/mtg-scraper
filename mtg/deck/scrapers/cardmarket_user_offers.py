@@ -35,6 +35,7 @@ open until the "verify you are human" challenge is solved once for the session.
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import unicodedata
@@ -107,12 +108,20 @@ class WantedCard:
     """One entry of a wants list: a card name and how many copies are needed.
 
     ``link`` pins the printing to one Cardmarket product (or ``/Cards/``
-    overview for any printing); when it is ``None`` every expansion is wanted.
+    overview for any printing); ``alternatives`` lists further exact printings
+    that may cover the same copies.  When both are empty every expansion is
+    wanted.
     """
 
     name: str
     quantity: int = 1
     link: str | None = None
+    alternatives: tuple[str, ...] = ()
+
+    @property
+    def links(self) -> tuple[str, ...]:
+        """The pinned product links; more than one means any of them is fine."""
+        return ((self.link,) if self.link else ()) + self.alternatives
 
 
 @dataclass(frozen=True)
@@ -188,6 +197,77 @@ def parse_wants(text: str) -> list[WantedCard]:
             continue
         cards.append(WantedCard(line, quantity))
     return cards
+
+
+def parse_wants_json(text: str) -> list[WantedCard]:
+    """Parse a JSON wants list with optional alternative printings.
+
+    The document is either a list of card objects or an object with a
+    ``"cards"`` list::
+
+        {
+          "cards": [
+            {"name": "Snakeskin Veil", "quantity": 4,
+             "printings": ["https://.../Snakeskin-Veil-V1",
+                           "https://.../Snakeskin-Veil-V3"]},
+            {"name": "Nix", "quantity": 4}
+          ]
+        }
+
+    ``quantity`` defaults to ``1``.  ``printings`` may be a list or a single
+    URL; all of them are interchangeable.  Without ``printings`` every printing
+    of the card is wanted, exactly like a ``qty name`` row.  ``"links"`` and
+    ``"link"`` are accepted as aliases.
+    """
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as error:
+        raise ValueError(
+            f"invalid JSON at line {error.lineno}, column {error.colno}: "
+            f"{error.msg}") from None
+    if isinstance(data, dict):
+        data = data.get("cards", data.get("wants"))
+        if data is None:
+            raise ValueError('expected a list of cards or an object with "cards"')
+    if not isinstance(data, list):
+        raise ValueError('expected a list of cards or an object with "cards"')
+
+    cards: list[WantedCard] = []
+    for index, entry in enumerate(data, start=1):
+        where = f"card {index}: "
+        if not isinstance(entry, dict):
+            raise ValueError(f"{where}expected an object with a card name")
+        name = entry.get("name")
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f"{where}missing card name")
+        quantity = entry.get("quantity", 1)
+        if isinstance(quantity, bool) or not isinstance(quantity, int) or quantity < 1:
+            raise ValueError(f"{where}quantity must be a positive integer")
+        printings = entry.get("printings", entry.get("links", []))
+        if printings is None:
+            printings = []
+        elif isinstance(printings, str):
+            printings = [printings]
+        if not isinstance(printings, list) or not all(
+                isinstance(url, str) and url.strip() for url in printings):
+            raise ValueError(f"{where}'printings' must be a list of Cardmarket links")
+        link = entry.get("link")
+        if link is not None:
+            if not isinstance(link, str) or not link.strip():
+                raise ValueError(f"{where}'link' must be a Cardmarket link")
+            printings = [link, *printings]
+        links = [url.strip() for url in printings]
+        cards.append(WantedCard(
+            name.strip(), quantity, links[0] if links else None, tuple(links[1:])))
+    return cards
+
+
+def load_wants_file(path: Path) -> list[WantedCard]:
+    """Read a wants file, using the JSON format for a ``.json`` suffix."""
+    text = path.read_text(encoding="utf-8")
+    if path.suffix.lower() == ".json":
+        return parse_wants_json(text)
+    return parse_wants(text)
 
 
 def _has_word(haystack: str, needle: str) -> bool:
@@ -614,6 +694,8 @@ __all__ = [
     "USER_OFFERS_URL",
     "WantedCard",
     "CardmarketUserOffersScraper",
+    "load_wants_file",
     "normalize_card_name",
     "parse_wants",
+    "parse_wants_json",
 ]

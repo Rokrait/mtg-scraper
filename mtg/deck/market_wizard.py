@@ -235,37 +235,54 @@ def load_link_wants(
     """``(demand, offers, names)`` for a links wants list (see ``parse_links``).
 
     An exact product link is keyed by its URL, so only that printing is
-    bought; a ``/Cards/`` link is keyed by the card's normalized name (any
-    printing, like a ``qty name`` line) once the scraper has resolved it.
-    Unscraped links get a key without offers, so they show up as uncovered.
+    bought; a group of alternative printings is keyed by all their URLs, with
+    the offers pooled so any mix may cover the copies.  A ``/Cards/`` link is
+    keyed by the card's normalized name (any printing, like a ``qty name``
+    line) once the scraper has resolved it.  Unscraped links get a key without
+    offers, so they show up as uncovered.
     """
+    links = list(links)
     resolved = market_db.card_link_names(conn)
     demand: dict[str, int] = {}
     names: dict[str, str] = {}
-    product_urls: list[str] = []
+    offers: dict[str, list[OfferView]] = {}
+    product_links = [link for link in links if link.is_product]
+    product_urls = sorted({url for link in product_links for url in link.urls})
+    by_url = (_query_offers(conn, "p.url", product_urls, languages)
+              if product_urls else {})
+    product_names: dict[str, str] = {}
+    if product_urls:
+        for row in conn.execute(
+                f"SELECT url, card_name FROM products "
+                f"WHERE url IN ({','.join('?' * len(product_urls))})", product_urls):
+            product_names[row["url"]] = row["card_name"]
+
     card_keys: list[str] = []
     for link in links:
         if link.is_product:
-            key = link.url
-            product_urls.append(key)
+            key = link.key
+            if key not in offers:
+                offers[key] = sorted(
+                    (offer for url in link.urls for offer in by_url.get(url, [])),
+                    key=lambda offer: offer.price)
+                name = next(
+                    (product_names[url] for url in link.urls if url in product_names),
+                    None)
+                names.setdefault(key, name or link.slug_name)
         elif link.url in resolved:
             name, key = resolved[link.url]
             card_keys.append(key)
             names.setdefault(key, name)
+            offers.setdefault(key, [])
         else:
             key = link.url
+            names.setdefault(key, link.slug_name)
+            offers.setdefault(key, [])
         demand[key] = demand.get(key, 0) + link.quantity
-        names.setdefault(key, link.slug_name)
 
-    offers: dict[str, list[OfferView]] = {key: [] for key in demand}
-    if product_urls:
-        offers.update(_query_offers(conn, "p.url", product_urls, languages))
-        for row in conn.execute(
-                f"SELECT url, card_name FROM products "
-                f"WHERE url IN ({','.join('?' * len(product_urls))})", product_urls):
-            names[row["url"]] = row["card_name"]
     if card_keys:
-        offers.update(load_offers(conn, card_keys, languages=languages))
+        offers.update(load_offers(
+            conn, list(dict.fromkeys(card_keys)), languages=languages))
     return demand, offers, names
 
 

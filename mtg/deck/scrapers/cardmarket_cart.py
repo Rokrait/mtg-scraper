@@ -239,11 +239,13 @@ def check_list(
     """Compare the cart articles of a fill with the list; one entry per mismatch.
 
     A product link (``qty;name;link`` row or links file line) is matched only
-    by cart articles of exactly that printing; a name row (and a ``/Cards/``
-    link, named through ``link_names``: ``{url: card name}``) by the copies of
-    the card left over in any printing.  Copies of a card nobody asked for, or
-    more than wanted, are reported too.  Each entry is ``{"row", "url",
-    "wanted", "in_cart"}``; an empty list means the cart matches the list.
+    by cart articles of exactly that printing; alternative printings of one row
+    share the wanted copies, so any mix of them is accepted.  A name row (and a
+    ``/Cards/`` link, named through ``link_names``: ``{url: card name}``) is
+    matched by the copies of the card left over in any printing.  Copies of a
+    card nobody asked for, or more than wanted, are reported too.  Each entry
+    is ``{"row", "url", "urls", "wanted", "in_cart"}``; an empty list means the
+    cart matches the list.
     """
     lines = [line for line in lines if line.card]
     link_names = link_names or {}
@@ -274,21 +276,25 @@ def check_list(
             wanted_name[key] = wanted_name.get(key, 0) + link.quantity
             display.setdefault(key, name)
             continue
-        have = by_url.get(link.url, 0)
-        if link.url in url_name:
-            key = url_name[link.url]
+        urls = link.urls
+        have = sum(by_url.get(url, 0) for url in urls)
+        keys = {url_name[url] for url in urls if url in url_name}
+        key = next(iter(keys)) if len(keys) == 1 else None
+        if key:
             pinned[key] = pinned.get(key, 0) + min(have, link.quantity)
         if have < link.quantity:
-            label = display.get(url_name.get(link.url, ""), link.slug_name)
-            problems.append({"row": f"{link.quantity};{label};{link.url}", "url": link.url,
-                             "wanted": link.quantity, "in_cart": have})
+            label = display.get(key or "", link.slug_name)
+            problems.append({
+                "row": f"{link.quantity};{label};{'|'.join(urls)}",
+                "url": urls[0] if len(urls) == 1 else None,
+                "urls": list(urls), "wanted": link.quantity, "in_cart": have})
     for key in sorted(set(by_name) | set(wanted_name)):
         # copies not taken by a pinned printing count for the card's name rows
         have = by_name.get(key, 0) - pinned.get(key, 0)
         want = wanted_name.get(key, 0)
         if have != want:
             label = display[key] if want else f"{display[key]} (other printing or extra)"
-            problems.append({"row": f"{want};{label}", "url": None,
+            problems.append({"row": f"{want};{label}", "url": None, "urls": [],
                              "wanted": want, "in_cart": have})
     return problems
 

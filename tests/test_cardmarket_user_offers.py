@@ -5,6 +5,7 @@ from mtg.deck.scrapers.cardmarket_user_offers import (
     WantedCard,
     normalize_card_name,
     parse_wants,
+    parse_wants_json,
 )
 
 USER_URL = (
@@ -110,6 +111,33 @@ def test_parse_wants_rejects_extra_semicolon_fields():
     import pytest
     with pytest.raises(ValueError, match="line 1"):
         parse_wants("1;Nix;https://e.test/nix;extra")
+
+
+def test_parse_wants_json_reads_alternative_printings():
+    v1 = "https://www.cardmarket.com/en/Magic/Products/Singles/Mystical-Archive/Snakeskin-Veil-V1"
+    v3 = "https://www.cardmarket.com/en/Magic/Products/Singles/Mystical-Archive/Snakeskin-Veil-V3"
+    cards = parse_wants_json(f"""
+    {{"cards": [
+      {{"name": "Snakeskin Veil", "quantity": 4, "printings": ["{v1}", "{v3}"]}},
+      {{"name": "Nix", "quantity": 4}},
+      {{"name": "Roiling Vortex"}}
+    ]}}
+    """)
+    assert cards == [
+        WantedCard("Snakeskin Veil", 4, v1, (v3,)),
+        WantedCard("Nix", 4),
+        WantedCard("Roiling Vortex", 1),
+    ]
+
+
+def test_parse_wants_json_validates_quantity_and_printings():
+    import pytest
+    with pytest.raises(ValueError, match="quantity"):
+        parse_wants_json('[{"name": "Nix", "quantity": 0}]')
+    with pytest.raises(ValueError, match="printings"):
+        parse_wants_json('[{"name": "Nix", "printings": [1]}]')
+    with pytest.raises(ValueError, match="invalid JSON"):
+        parse_wants_json("[")
 
 
 def test_builds_search_url_from_pasted_filters():

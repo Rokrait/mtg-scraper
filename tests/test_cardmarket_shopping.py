@@ -186,6 +186,14 @@ https://www.cardmarket.com/en/Magic/Products/Singles/The-Hobbit/Wood-Elves?langu
         parse_links("Adarkar Wastes")
 
 
+def test_parse_links_groups_alternative_printings():
+    v1 = "https://www.cardmarket.com/en/Magic/Products/Singles/Mystical-Archive/Snakeskin-Veil-V1"
+    v3 = "https://www.cardmarket.com/en/Magic/Products/Singles/Mystical-Archive/Snakeskin-Veil-V3"
+    links = parse_links(f"4 {v1}|{v3}\n2 {v3}|{v1}\n")
+    assert links == [WantedLink(v1, 6, (v3,))]
+    assert links[0].key == "|".join(sorted((v1, v3)))
+
+
 def test_split_wants_keeps_names_and_accumulates_exact_printing_links():
     nix = "https://www.cardmarket.com/en/Magic/Products/Singles/Future-Sight/Nix"
     names, links = split_wants([
@@ -195,6 +203,18 @@ def test_split_wants_keeps_names_and_accumulates_exact_printing_links():
     ])
     assert names == [WantedCard("Lavinia, Azorius Renegade", 4)]
     assert links == [WantedLink(nix, 3)]
+
+
+def test_split_wants_groups_printings_of_one_row():
+    v1 = "https://www.cardmarket.com/en/Magic/Products/Singles/Mystical-Archive/Snakeskin-Veil-V1"
+    v3 = "https://www.cardmarket.com/en/Magic/Products/Singles/Mystical-Archive/Snakeskin-Veil-V3"
+    names, links = split_wants([
+        WantedCard("Snakeskin Veil", 4, v1, (v3,)),
+        WantedCard("Nix", 4),
+        WantedCard("Snakeskin Veil", 2, f"{v3}|{v1}"),
+    ])
+    assert names == [WantedCard("Nix", 4)]
+    assert links == [WantedLink(v1, 6, (v3,))]
 
 
 def test_parse_product_header_splits_name_and_expansion():

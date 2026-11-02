@@ -48,9 +48,11 @@ just --list                  # all recipes
 `make plan LIST=...`, `make cart LIST=...`, `make add LIST=...`, etc. Extra
 script options go after the list: `just plan export/new3.csv --shipping 4`.
 
-A list is a **wants file** (`qty name` lines, or `qty;name[;link]` rows where a
-link pins the printing and no link means every expansion) or a **links file**
-(one Cardmarket URL per line). `just`/`make` detect the kind automatically.
+A list is a **wants file** (`qty name` lines, `qty;name[;link]` rows, or a
+`.json` list with optional alternative `printings`) or a **links file** (one
+Cardmarket URL per line). A link pins one printing, no link means every
+expansion, and several `printings` may cover the same copies in any mix.
+`just`/`make` detect the kind automatically.
 
 Direct equivalents (default `--db var/output/cardmarket_offers.db`):
 
