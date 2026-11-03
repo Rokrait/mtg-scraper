@@ -45,6 +45,7 @@ from __future__ import annotations
 import heapq
 import logging
 import random
+import time
 import sqlite3
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -574,12 +575,24 @@ class ShoppingWizard:
         add/remove/swap can leave.  The RNG is seeded, so runs are repeatable.
         """
         rng = random.Random(self.seed)
+        _log.info("Wizard searching: %d card(s), %d candidate seller(s)",
+                  len(self.cards), len(self._sellers))
+        started = last_beat = time.monotonic()
         best, _ = self._local_search(self._greedy_add(set()))
         best_total = self._exact_total(best)
+        _log.info("Wizard first plan: %.2f EUR with %d seller(s); improving "
+                  "(up to %d rounds)", best_total, len(best), self.iterations)
         stale = 0
-        for _ in range(self.iterations):
+        for round_no in range(1, self.iterations + 1):
             if stale >= self.patience or not best:
                 break
+            now = time.monotonic()
+            if now - last_beat >= 5:
+                last_beat = now
+                _log.info("Wizard still working: round %d/%d, best %.2f EUR "
+                          "with %d seller(s), %.0fs elapsed",
+                          round_no, self.iterations, best_total, len(best),
+                          now - started)
             stale += 1
             drop = set(rng.sample(sorted(best), rng.randint(1, min(4, len(best)))))
             sellers, _ = self._local_search(self._greedy_add(best - drop, banned=drop))
@@ -587,8 +600,9 @@ class ShoppingWizard:
             total = self._exact_total(sellers)
             if total < best_total - 1e-9:
                 best, best_total, stale = sellers, total, 0
-                _log.debug("Wizard perturbation: %.2f EUR with %d seller(s)",
-                           best_total, len(best))
+                _log.info("Wizard improved to %.2f EUR with %d seller(s) (round %d)",
+                          best_total, len(best), round_no)
+        _log.info("Wizard dropping tracked-shipping sellers where cheaper...")
         return self._drop_tracked(best, best_total)
 
     def _drop_tracked(self, best: set[str], best_total: float) -> set[str]:

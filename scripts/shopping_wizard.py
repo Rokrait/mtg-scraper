@@ -263,6 +263,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         seller_shipping, shipping_note = _seller_shipping(conn, args)
         offers = load_offers(conn, demand, languages=languages) if demand else {}
+        _log.info("Loaded offers for %d of %d card(s)", len(offers), len(demand))
         if links:
             link_demand, link_offers, link_names = load_link_wants(
                 conn, links, languages=languages)
