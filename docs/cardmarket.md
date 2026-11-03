@@ -1,6 +1,7 @@
 # Cardmarket (detailed)
 
-Detailed reference for the Cardmarket scrapers and the shopping wizard.
+Detailed reference for the Cardmarket scrapers and the shopping wizard (the wizard's
+full usage guide is [`shopping-wizard.md`](shopping-wizard.md)).
 For the short workflow and the `just`/`make` commands, see the
 [README](../README.md#cardmarket-buying-scrape--plan--cart).
 
@@ -318,6 +319,7 @@ one more copy). `just`/`make` detect the kind from the content.
 just add export/new3.csv     # update prices + plan + put it into the cart
 just scrape export/new3.csv  # only scrape (a new list reads every printing)
 just refresh export/new3.csv # only update prices (data older than 1 h)
+just price export/new3.csv   # cheapest total from an empty cart (no Chrome, no cart)
 just plan export/new3.csv    # only plan → var/output/plans/new3.json
 just cart export/new3.csv    # only put that plan into the cart
 just best export/new3.csv    # plan + fill in up to 3 rounds, keep the cheapest
@@ -361,7 +363,9 @@ PYTHONPATH=. .venv/bin/python scripts/scrape_cardmarket_offers.py --wants-file e
 PYTHONPATH=. .venv/bin/python scripts/scrape_cardmarket_offers.py --links-file export/auction.txt --launch-chrome
 ```
 
-A new list reads every printing of every card (~75 cards ≈ 2 h). Running the
+A scrape reads each card's 5 cheapest expansions (`--max-expansions`, `0` = every
+expansion; basic lands are skipped) and `--estimate` keeps anything scraped within 14
+days. See [`shopping-wizard.md`](shopping-wizard.md) for all options. Running the
 same command again later is a **price update**: only each card's 5 cheapest
 printings are re-read (≈ 75 min), older snapshots are kept as price history.
 Re-scrape shortly before filling the cart — offers sell out within hours, and

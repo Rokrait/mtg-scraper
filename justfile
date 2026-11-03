@@ -19,6 +19,10 @@ scrape list *args:
 refresh list *args:
     make --no-print-directory refresh LIST="{{list}}" ARGS="{{args}}"
 
+# Cheapest total of a list from an empty cart (no Chrome): `just price export/precon-pick.csv`
+price list *args:
+    make --no-print-directory price LIST="{{list}}" ARGS="{{args}}"
+
 # Cheapest sellers for a list, priced on top of what is in the cart right now
 plan list *args:
     make --no-print-directory plan LIST="{{list}}" ARGS="{{args}}"

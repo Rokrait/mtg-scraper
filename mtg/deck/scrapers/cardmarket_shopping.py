@@ -62,13 +62,29 @@ PAGE_RE = re.compile(r"\bPage\s+(\d+)\s+of\s+(\d+)\b", re.IGNORECASE)
 ART_SERIES_RE = re.compile(r"art[\s-]*series", re.IGNORECASE)
 # A Singles product page: /Magic/Products/Singles/<expansion>/<card>
 SINGLES_PRODUCT_RE = re.compile(r"/Magic/Products/Singles/([^/?#]+)/([^/?#]+)")
+# A sealed precon page: /Magic/Products/Preconstructed-Decks/<deck>.  It is an
+# exact product like a Singles page (one fixed printing, offers per seller).
+PRECON_PRODUCT_RE = re.compile(r"/Magic/Products/Preconstructed-Decks/([^/?#]+)")
+PRECON_PATH = "/Products/Preconstructed-Decks/"
 # A wanted link: an exact Singles product or a card overview (any printing),
 # in any site language; the query string (filters) is ignored.
 WANTED_LINK_RE = re.compile(
     r"^https?://(?:www\.)?cardmarket\.com/[a-z]{2}/Magic/"
-    r"(?P<path>Products/Singles/[^/?#\s]+/[^/?#\s]+|Cards/[^/?#\s]+)/?(?:[?#]\S*)?$")
+    r"(?P<path>Products/Singles/[^/?#\s]+/[^/?#\s]+"
+    r"|Products/Preconstructed-Decks/[^/?#\s]+"
+    r"|Cards/[^/?#\s]+)/?(?:[?#]\S*)?$")
 SITE_URL = "https://www.cardmarket.com/en/Magic"
 SHOW_MORE_TEXT = "show more results"
+
+def is_precon_url(url: str) -> bool:
+    """``True`` for a Cardmarket preconstructed-deck product link."""
+    return PRECON_PATH in url
+
+
+def is_product_url(url: str) -> bool:
+    """``True`` for an exact product link (a Singles printing or a precon deck)."""
+    return "/Products/Singles/" in url or is_precon_url(url)
+
 
 # The buyer filters the Shopping Wizard should honour.  Kept ordered so the
 # generated URL matches the one on the Cardmarket website.
@@ -135,7 +151,7 @@ class WantedLink:
     @property
     def is_product(self) -> bool:
         """``True`` for exact printings, ``False`` for a ``/Cards/`` link."""
-        return "/Products/Singles/" in self.url
+        return is_product_url(self.url)
 
     @property
     def slug_name(self) -> str:
@@ -164,7 +180,7 @@ def _canonical_links(values: Iterable[str], where: str = "") -> list[str]:
                 urls.append(url)
     if not urls:
         raise ValueError(f"{where}missing Cardmarket link")
-    if len(urls) > 1 and any("/Products/Singles/" not in url for url in urls):
+    if len(urls) > 1 and not all(is_product_url(url) for url in urls):
         raise ValueError(
             f"{where}alternative printings must be exact Cardmarket product links")
     return urls
@@ -200,12 +216,30 @@ def parse_links(text: str) -> list[WantedLink]:
             for key in order]
 
 
-def split_wants(cards: Iterable[WantedCard]) -> tuple[list[WantedCard], list[WantedLink]]:
+BASIC_LAND_NAMES = frozenset({
+    "plains", "island", "swamp", "mountain", "forest", "wastes",
+    "snow covered plains", "snow covered island", "snow covered swamp",
+    "snow covered mountain", "snow covered forest", "snow covered wastes"})
+
+
+def is_basic_land(name: str) -> bool:
+    """``True`` for a basic land name (Plains ... Wastes, also Snow-Covered).
+
+    Basics have dozens of expansions and cost cents, so searching them is slow
+    and pointless: the scraper, wizard and cart skip name rows of basic lands.
+    """
+    return normalize_card_name(name) in BASIC_LAND_NAMES
+
+
+def split_wants(
+        cards: Iterable[WantedCard], *, skip_basic_lands: bool = True,
+) -> tuple[list[WantedCard], list[WantedLink]]:
     """Split parsed wants rows into name searches and exact-printing links.
 
     A row with links becomes a :class:`WantedLink` and buys only those
     printings, in any mix (repeated rows add copies); a row without one keeps
-    its name and is searched across every expansion.
+    its name and is searched across every expansion.  Name rows of basic lands
+    are dropped (``skip_basic_lands``); a basic with a link is kept.
     """
     names: list[WantedCard] = []
     quantities: dict[tuple[str, ...], int] = {}
@@ -220,6 +254,8 @@ def split_wants(cards: Iterable[WantedCard]) -> tuple[list[WantedCard], list[Wan
                 representatives[key] = urls
                 quantities[key] = 0
             quantities[key] += card.quantity
+        elif skip_basic_lands and is_basic_land(card.name):
+            _log.info("Skipping basic land %r (not scraped or planned)", card.name)
         else:
             names.append(card)
     return names, [WantedLink(representatives[key][0], quantities[key], representatives[key][1:])
@@ -238,7 +274,9 @@ def parse_product_header(soup: BeautifulSoup) -> tuple[str | None, str | None]:
     span = heading.find("span")
     expansion = None
     if span is not None:
-        expansion = re.sub(r"\s*-\s*Singles$", "", clean_text(span.get_text(" ", strip=True)))
+        expansion = re.sub(
+            r"\s*-\s*(Singles|Preconstructed Decks)$", "",
+            clean_text(span.get_text(" ", strip=True)))
     name = clean_text(" ".join(
         str(part) for part in heading.find_all(string=True, recursive=False)))
     return name or None, expansion or None
@@ -444,8 +482,14 @@ class CardmarketShoppingScraper(CardmarketFetcher):
         return f"{SEARCH_URL}?{urlencode(params)}"
 
     def offers_url(self, product_url: str) -> str:
+        filters = self.offer_filters
+        if is_precon_url(product_url):
+            # a sealed deck has no condition, so that filter could hide offers;
+            # the query string of the link itself (``?language=1``) is replaced
+            filters = [item for item in filters if item[0] != "minCondition"]
+            product_url = product_url.split("?", 1)[0]
         separator = "&" if urlsplit(product_url).query else "?"
-        return f"{product_url}{separator}{urlencode(self.offer_filters)}"
+        return f"{product_url}{separator}{urlencode(filters)}"
 
     @staticmethod
     def _total_pages(soup: BeautifulSoup) -> int | None:
@@ -596,7 +640,9 @@ class CardmarketShoppingScraper(CardmarketFetcher):
         slug = SINGLES_PRODUCT_RE.search(url)
         product = Product(
             card_name=name or WantedLink(url, 1).slug_name,
-            expansion=expansion or (slug.group(1).replace("-", " ") if slug else ""),
+            expansion=expansion or (
+                slug.group(1).replace("-", " ") if slug
+                else "Preconstructed Decks" if is_precon_url(url) else ""),
             url=url)
         return product, parse_singles_offers(soup)
 
@@ -673,7 +719,11 @@ __all__ = [
     "DEFAULT_OFFER_FILTERS",
     "SEARCH_URL",
     "WantedLink",
+    "BASIC_LAND_NAMES",
     "canonical_link",
+    "is_basic_land",
+    "is_precon_url",
+    "is_product_url",
     "offer_buyable",
     "parse_links",
     "split_wants",

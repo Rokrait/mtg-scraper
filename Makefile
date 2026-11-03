@@ -24,7 +24,7 @@ NAME = $(basename $(notdir $(LIST)))
 LIST_FLAG = $$(if [ "$(suffix $(LIST))" = ".json" ]; then echo --wants-file; elif grep -v '^[[:space:]]*\#' "$(LIST)" | grep -q ';'; then echo --wants-file; elif grep -qs 'cardmarket\.com/' "$(LIST)"; then echo --links-file; else echo --wants-file; fi)
 
 .DEFAULT_GOAL := help
-.PHONY: help chrome check-list scrape refresh plan cart add best replan history shipping empty-cart cart-status test
+.PHONY: help chrome check-list scrape refresh price plan cart add best replan history shipping empty-cart cart-status test
 
 help:
 	@echo "Cardmarket buying workflow (LIST = wants file or links file)"
@@ -35,6 +35,7 @@ help:
 	@echo "  make add LIST=export/new2.txt      update prices + plan + put in cart"
 	@echo "  make scrape LIST=export/new2.txt   scrape a list (new list, or resume)"
 	@echo "  make refresh LIST=export/new2.txt  update prices (re-reads data older than 1 h)"
+	@echo "  make price LIST=export/new2.txt    cheapest total from an empty cart (no Chrome, no cart)"
 	@echo "  make plan LIST=export/new2.txt     cheapest sellers, on top of the current cart"
 	@echo "  make cart LIST=export/new2.txt     put the plan into the cart"
 	@echo "  make best LIST=export/new2.txt     plan + fill in up to 3 rounds, keep the cheapest"
@@ -71,6 +72,13 @@ scrape: check-list chrome
 refresh: check-list chrome
 	$(RUN) scripts/scrape_cardmarket_offers.py $(LIST_FLAG) "$(LIST)" --db $(DB) \
 		--chrome-cdp-url $(CDP) --max-age-hours 1 $(ARGS)
+
+# Cheapest total of a list as if the cart were empty: compares lists (decks vs
+# singles) with the scraped offers; needs neither Chrome nor the cart.
+price: check-list
+	@mkdir -p $(PLANS)
+	$(RUN) scripts/shopping_wizard.py $(LIST_FLAG) "$(LIST)" --db $(DB) --shipping-from-db \
+		--shipping $(SHIPPING) --output $(PLANS)/$(NAME).price.json $(ARGS)
 
 # Reads the real cart first: sellers already in it ship for free.
 plan: check-list chrome

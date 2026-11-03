@@ -201,7 +201,11 @@ def _query_offers(
     language_clause = ""
     if languages is not None:
         languages = list(languages)
-        language_clause = f"AND o.language IN ({','.join('?' * len(languages))})"
+        # a sealed precon page may show no language icon; the scrape already
+        # asked Cardmarket for English, so keep its unlabelled offers
+        language_clause = (
+            f"AND (o.language IN ({','.join('?' * len(languages))}) "
+            f"OR (o.language IS NULL AND p.url LIKE '%/Products/Preconstructed-Decks/%'))")
         params.extend(languages)
     placeholders = ",".join("?" * len(keys))
     rows = conn.execute(

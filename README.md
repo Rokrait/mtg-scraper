@@ -67,6 +67,25 @@ PYTHONPATH=. .venv/bin/python scripts/cardmarket_cart.py \
 
 Details: [`docs/cardmarket.md`](docs/cardmarket.md).
 
+## Buying preconstructed decks with the wizard
+
+A Cardmarket deck link (`/Products/Preconstructed-Decks/...`) is an exact
+product just like a Singles printing, so the whole wizard (scrape, cheapest
+sellers incl. shipping, cart) works on decks. `export/precon-all.csv` lists the
+candidate decks as `qty;name;link`; pick the ones to buy and run the normal
+recipes:
+
+```bash
+PYTHONPATH=. .venv/bin/python scripts/pick_precons.py --list
+PYTHONPATH=. .venv/bin/python scripts/pick_precons.py \
+  --deck "Enduring Enchantments" --deck "Virtue and Valor"   # -> export/precon-pick.csv
+just add export/precon-pick.csv     # or: just scrape / plan / cart
+```
+
+Scraping `export/precon-all.csv` once stores every seller's offers, so any
+subset (`precon-pick.csv`) can be re-planned without scraping again. Decks are
+read without the condition filter (sealed products have none).
+
 ## Cardmarket preconstructed decks
 
 ```bash

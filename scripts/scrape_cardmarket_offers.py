@@ -78,6 +78,18 @@ from mtg.deck.scrapers.cardmarket_user_offers import (
 
 _log = logging.getLogger(__name__)
 
+DEFAULT_MAX_AGE_HOURS = 12.0
+ESTIMATE_MAX_AGE_DAYS = 14
+
+
+def _max_age(args: argparse.Namespace) -> timedelta:
+    """How old a scrape may be before it is read again (an explicit value wins)."""
+    if args.max_age_hours is not None:
+        return timedelta(hours=args.max_age_hours)
+    if args.estimate:
+        return timedelta(days=ESTIMATE_MAX_AGE_DAYS)
+    return timedelta(hours=DEFAULT_MAX_AGE_HOURS)
+
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
@@ -107,12 +119,21 @@ def _build_parser() -> argparse.ArgumentParser:
         "--max-cards", type=int, default=0,
         help="only the first N wanted cards; 0 means all (default: %(default)s)")
     parser.add_argument(
-        "--max-expansions", type=int, default=0,
-        help="only the first N expansions per card; 0 means all (default: %(default)s)")
+        "--max-expansions", type=int, default=5,
+        help="only the N cheapest expansions per card (the search lists them by "
+             "price); 0 means every expansion (default: %(default)s)")
     parser.add_argument(
-        "--max-age-hours", type=float, default=12.0,
+        "--max-age-hours", type=float, default=None,
         help="re-scrape products whose last scrape is older than this; younger ones "
-             "are skipped so an interrupted run resumes (default: %(default)s)")
+             "are skipped so an interrupted run resumes (default: "
+             f"{DEFAULT_MAX_AGE_HOURS:g}, or {ESTIMATE_MAX_AGE_DAYS} days with --estimate)")
+    parser.add_argument(
+        "--estimate", action="store_true",
+        help="quick price estimate: keep every card/product scraped within the last "
+             f"{ESTIMATE_MAX_AGE_DAYS} days and only read what is missing or older, so "
+             "an earlier (even days old) run is continued instead of started again. "
+             "Prices may be stale: before buying, scrape without it (or use "
+             "`just refresh`/`just add`) so the cart gets current offers")
     parser.add_argument(
         "--top-expansions", type=int, default=5,
         help="on a rescrape, only re-read each card's N cheapest printings (plus new "
@@ -244,7 +265,10 @@ def main(argv: list[str] | None = None) -> int:
     conn = market_db.connect(args.db)
 
     # Every scrape adds a timestamped snapshot; only stale products are re-read.
-    max_age = timedelta(hours=args.max_age_hours)
+    max_age = _max_age(args)
+    if args.estimate:
+        _log.info("Estimate mode: keeping offers scraped within %d days; prices may be "
+                  "stale, scrape without --estimate before buying", ESTIMATE_MAX_AGE_DAYS)
 
     scraper = CardmarketShoppingScraper(
         offer_filters=_parse_filters(args.filter),
