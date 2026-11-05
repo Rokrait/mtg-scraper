@@ -140,7 +140,7 @@ def _cardview(view: dict[str, Any]) -> dict[str, Any]:
         "potential_decks": view.get("potential_decks"),
         "inclusion": _inclusion(view.get("num_decks"), view.get("potential_decks")),
     }
-    for key in ("lift", "synergy"):  # lift on card lists, synergy on tag pages
+    for key in ("lift", "synergy", "trend_zscore"):  # lift: card lists, synergy: tag pages, trend: top pages
         if view.get(key) is not None:
             out[key] = view[key]
     return out
@@ -203,6 +203,20 @@ def parse_card(slug: str, payload: dict[str, Any], *, oracle_id: str | None = No
                       "battle", "planeswalker", "land", "basic", "nonbasic")
             if k in payload
         },
+        "lists": _lists(payload, page_url),
+    }
+
+
+def parse_list_page(path: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """A plain list page such as ``top/enchantments/core/month`` (``path`` is the URL path)."""
+    page_url = f"{SITE_URL}/{path}"
+    return {
+        "provider": PROVIDER,
+        "kind": "list",
+        "slug": path,
+        "source_url": page_url,
+        "fetched_at": _now(),
+        "page": {"name": payload.get("header"), "bracket_counts": payload.get("bracket_counts")},
         "lists": _lists(payload, page_url),
     }
 
@@ -449,3 +463,75 @@ def status(artdb: Path = DEFAULT_ARTDB, links_tsv: Path = DEFAULT_LINKS_TSV,
         "tags": {"total": len(paths), "done": tag_done, "missing": tag_missing,
                  "remaining": len(paths) - tag_done - tag_missing},
     }
+
+
+# --------------------------------------------------------------------------- variants / generic pages
+
+COLORS = (
+    "colorless", "mono-white", "mono-blue", "mono-black", "mono-red", "mono-green",
+    "azorius", "boros", "dimir", "golgari", "gruul", "izzet", "orzhov", "rakdos", "selesnya", "simic",
+    "bant", "esper", "grixis", "jund", "naya", "abzan", "jeskai", "sultai", "mardu", "temur",
+    "glint-eye", "dune-brood", "ink-treader", "witch-maw", "yore-tiller", "five-color",
+)
+BRACKETS = ("core", "exhibition", "optimized", "upgraded", "cedh")
+TIMEFRAMES = ("week", "month")
+
+
+def tag_variants(tag: str) -> list[str]:
+    """``tokens`` plus its budget/expensive and per-colour variants (99 paths, many do not exist)."""
+    out = [tag, f"{tag}/budget", f"{tag}/expensive"]
+    for color in COLORS:
+        out += [f"{tag}/{color}", f"{tag}/{color}/budget", f"{tag}/{color}/expensive"]
+    return out
+
+
+def top_variants(path: str) -> list[str]:
+    """``top/enchantments`` plus bracket, week/month and bracket+week/month variants (18 pages)."""
+    out = [path, *(f"{path}/{b}" for b in BRACKETS), *(f"{path}/{t}" for t in TIMEFRAMES)]
+    for bracket in BRACKETS:
+        out += [f"{path}/{bracket}/{t}" for t in TIMEFRAMES]
+    return out
+
+
+def scrape_jobs(jobs: list[tuple[str, str]], output_dir: Path = DEFAULT_OUTPUT_DIR, *,
+                refresh: bool = False, retry_missing: bool = False, raw: bool = False,
+                delay: float = 1.0, timeout: float = 30.0) -> dict[str, int]:
+    """Resumable scrape of ``("tag", path)`` and ``("page", path)`` jobs.
+
+    ``page`` jobs are plain list pages (``top/enchantments``) stored under ``pages/``.
+    Existing files and pages logged as missing are skipped.
+    """
+    session = _session()
+    stats = {"jobs": len(jobs), "scraped": 0, "missing": 0, "skipped": 0, "errors": 0}
+    known_missing = {
+        kind: (set() if retry_missing else _read_missing(output_dir / folder / "_missing.jsonl"))
+        for kind, folder in (("tag", "tags"), ("page", "pages"))
+    }
+    requested = 0
+    for kind, path in jobs:
+        folder = "tags" if kind == "tag" else "pages"
+        if (not refresh and (output_dir / folder / f"{path}.json").exists()) or path in known_missing[kind]:
+            stats["skipped"] += 1
+            continue
+        if requested:
+            time.sleep(delay)
+        requested += 1
+        try:
+            if kind == "tag":
+                scrape_tag(path, output_dir, raw=raw, session=session, timeout=timeout)
+            else:
+                payload = fetch_json(session, path, timeout=timeout)
+                if raw:
+                    _write_json(output_dir / "raw" / "pages" / f"{path}.json", payload)
+                _write_json(output_dir / "pages" / f"{path}.json", parse_list_page(path, payload))
+        except Missing:
+            stats["missing"] += 1
+            _log_missing(output_dir / folder / "_missing.jsonl", path)
+            _log.info("%-4s %-50s no EDHREC page", kind, path)
+        except Exception:
+            _log.exception("%s %s failed", kind, path)
+            stats["errors"] += 1
+        else:
+            stats["scraped"] += 1
+            _log.info("%-4s %s", kind, path)
+    return stats

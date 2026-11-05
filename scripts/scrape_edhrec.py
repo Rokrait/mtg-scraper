@@ -28,6 +28,7 @@ import argparse
 import json
 import logging
 from pathlib import Path
+from urllib.parse import urlparse
 
 from mtg.deck.scrapers import edhrec_data as ed
 
@@ -38,6 +39,11 @@ def main(argv: list[str] | None = None) -> None:
                         help="card page (repeatable)")
     parser.add_argument("--tag", action="append", default=[], metavar="URL_OR_PATH",
                         help="tag page, e.g. tokens or tokens/mono-white/budget (repeatable)")
+    parser.add_argument("--page", action="append", default=[], metavar="URL_OR_PATH",
+                        help="plain list page, e.g. top/enchantments (repeatable)")
+    parser.add_argument("--variants", action="store_true",
+                        help="with --page/--tag: also scrape the sublinks (top: brackets, week/month; "
+                             "tag: budget/expensive and the 32 colour identities); resumable")
     parser.add_argument("--db-cards", action="store_true", help="scrape every commander-legal card of the DB")
     parser.add_argument("--all-tags", action="store_true", help="scrape every tag page of the links file")
     parser.add_argument("--status", action="store_true", help="show progress (done / missing / remaining) and exit")
@@ -57,8 +63,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--timeout", type=float, default=30.0, help="per-request timeout in seconds")
     parser.add_argument("--verbose", action="store_true", help="debug logging")
     args = parser.parse_args(argv)
-    if not (args.card or args.tag or args.db_cards or args.all_tags or args.status):
-        parser.error("give --card, --tag, --db-cards, --all-tags or --status")
+    if not (args.card or args.tag or args.page or args.db_cards or args.all_tags or args.status):
+        parser.error("give --card, --tag, --page, --db-cards, --all-tags or --status")
 
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                         format="%(asctime)s %(levelname)s %(message)s")
@@ -69,13 +75,25 @@ def main(argv: list[str] | None = None) -> None:
             print(f"{kind:6} total {st['total']:>6}  done {st['done']:>6}  "
                   f"missing {st['missing']:>6}  remaining {st['remaining']:>6}")
         return
+    common = dict(limit=args.limit, shuffle_seed=args.shuffle, refresh=args.refresh,
+                  retry_missing=args.retry_missing, raw=args.raw, delay=args.delay, timeout=args.timeout)
+    if args.page or (args.tag and args.variants):
+        jobs = []
+        for value in args.page:
+            path = urlparse(value).path.strip("/") if "://" in value else value.strip("/")
+            jobs += [("page", p) for p in (ed.top_variants(path) if args.variants else [path])]
+        for value in args.tag:
+            tag = ed.parse_target(value, "tags")
+            jobs += [("tag", p) for p in (ed.tag_variants(tag) if args.variants else [tag])]
+        print(json.dumps({"pages": ed.scrape_jobs(jobs, args.output_dir, refresh=args.refresh,
+                                                  retry_missing=args.retry_missing, raw=args.raw,
+                                                  delay=args.delay, timeout=args.timeout)}))
+        args.tag = []
     if args.card or args.tag:
         for path in ed.scrape([ed.parse_target(c, "cards") for c in args.card],
                               [ed.parse_target(t, "tags") for t in args.tag],
                               args.output_dir, raw=args.raw, delay=args.delay, timeout=args.timeout):
             print(path)
-    common = dict(limit=args.limit, shuffle_seed=args.shuffle, refresh=args.refresh,
-                  retry_missing=args.retry_missing, raw=args.raw, delay=args.delay, timeout=args.timeout)
     if args.db_cards:
         print(json.dumps({"cards": ed.scrape_db_cards(args.artdb, args.output_dir, **common)}))
     if args.all_tags:
