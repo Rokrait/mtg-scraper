@@ -61,3 +61,19 @@ chrome:
 
 test:
     make --no-print-directory test
+
+# EDHREC: scrape every card of the mtg-db (1 req/s, resumable): `just edhrec-cards`, test: `just edhrec-cards --limit 25 --shuffle 1`
+edhrec-cards *args:
+    make --no-print-directory edhrec-cards ARGS="{{args}}"
+
+# EDHREC: scrape every tag page incl. colour and budget/expensive variants (resumable)
+edhrec-tags *args:
+    make --no-print-directory edhrec-tags ARGS="{{args}}"
+
+# EDHREC: only the tag pages EDHREC lists in its sitemap (about 10.5k, skips the generated URLs)
+edhrec-tags-sitemap *args:
+    make --no-print-directory edhrec-tags-sitemap ARGS="{{args}}"
+
+# EDHREC: progress of both crawls (done / missing / remaining)
+edhrec-status:
+    make --no-print-directory edhrec-status

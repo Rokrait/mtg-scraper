@@ -128,3 +128,22 @@ empty-cart: chrome
 
 test:
 	$(RUN) -m pytest -q tests --deselect tests/test_bulk.py::test_download
+
+# EDHREC metadata (cards from the mtg-db, tag pages from edhrec-links.tsv), 1 request/s.
+# Resumable: finished pages are skipped. ARGS go to scripts/scrape_edhrec.py
+# (e.g. ARGS="--limit 25 --shuffle 1", --retry-missing, --refresh, --delay 2).
+EDHREC_OUT := var/output/edhrec
+
+edhrec-cards:
+	@mkdir -p $(EDHREC_OUT)
+	$(RUN) scripts/scrape_edhrec.py --db-cards $(ARGS) 2>&1 | tee -a $(EDHREC_OUT)/cards.log
+
+edhrec-tags:
+	@mkdir -p $(EDHREC_OUT)
+	$(RUN) scripts/scrape_edhrec.py --all-tags $(ARGS) 2>&1 | tee -a $(EDHREC_OUT)/tags.log
+
+edhrec-tags-sitemap:
+	@$(MAKE) --no-print-directory edhrec-tags ARGS="--sitemap-only $(ARGS)"
+
+edhrec-status:
+	@$(RUN) scripts/scrape_edhrec.py --status $(ARGS)
