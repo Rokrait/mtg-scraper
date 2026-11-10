@@ -21,6 +21,8 @@ Run each with `--help` for the full option list.
 | `market_service.py` | HTTP job service that runs the two Cardmarket scrapers for the mtg-builder `/market` tab (used by the `market-scraper` Docker container). |
 | `scrape_mtgwtf_precons.py` | Scrape preconstructed decklists from mtg.wtf (`--output`, `--set`, `--type`, `--deck-types-only`, `--limit`, `--delay`, `--timeout`, `--fresh`, `--index-only`). |
 | `scrape_mtgpics_combos.py` | Scrape the mtgpics.com combo database (`--output`, `--query`, `--delay`, `--timeout`, `--max-pages`, `--fresh`). |
+| `scrape_edhrec.py` | Scrape EDHREC card, tag and list pages from `json.edhrec.com` (`--card`/`--tag`/`--page`, `--variants`, `--db-cards`, `--all-tags`, `--sitemap-only`, `--status`, `--limit`, `--shuffle`, `--refresh`, `--retry-missing`, `--raw`, `--delay`, `--timeout`, `--output-dir`, `--artdb`, `--links-tsv`, `--verbose`). See [`docs/edhrec/scrape.md`](edhrec/scrape.md) and the `just edhrec-*` recipes. |
+| `export_edhrec_report.py` | Build a Markdown report plus CSV from scraped EDHREC list/tag pages (`--dir`, `--tag`, `--top`, `-n`, `--min-decks`, `--min-synergy`, `--no-colors`, `--out`). |
 | `update_preconstructed_catalog.py` | Merge the Cardmarket availability JSON into the catalog HTML (`--availability`, `--catalog`, `--output`, `--allow-incomplete`, `--dry-run`). |
 | `import_decks_to_sqlite.py` | Import exported deck JSONs into per-format SQLite (`--json-dir`, `--db`). |
 | `migrate_deck_db.py` | Split a legacy single `data/decks.db` into per-format DBs (`--source`, `--data-dir`, `--overwrite`). |
