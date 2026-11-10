@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Export your Cardmarket wants lists as decklists.
 
-Each saved wants list is written to ``export/<list>.txt`` as a decklist
-(``qty name`` per line, sorted), overwriting the previous file.  Examples from
-the repository root::
+Each saved wants list is written to ``export/<list>.json`` as a JSON wants file
+(``--export-format txt`` writes a ``qty name`` decklist instead), overwriting the
+previous file.  A want limited to expansions carries ``printings``: the exact
+Cardmarket links of those expansions, any mix of which may cover its copies.
+Examples from the repository root::
 
     # scrape every saved list; one decklist per list under export/
     PYTHONPATH=. .venv/bin/python scripts/scrape_cardmarket_wants.py \
@@ -34,10 +36,12 @@ from mtg.deck.scrapers.cardmarket_base import (
     copy_chrome_profile,
     reset_chrome_profile,
 )
+from mtg.deck.scrapers.cardmarket_shopping import CardmarketShoppingScraper
 from mtg.deck.scrapers.cardmarket_wants import (
     WANTS_URL,
     CardmarketWantsScraper,
 )
+from mtg.deck.scrapers.cardmarket_wants_export import build_wants_json, database_lookup
 
 _log = logging.getLogger(__name__)
 
@@ -61,8 +65,20 @@ def _build_parser() -> argparse.ArgumentParser:
         help="write one decklist (qty name, sorted) per wants list into this directory, "
              "overwriting existing files (default: %(default)s)")
     parser.add_argument(
+        "--export-format", choices=("json", "txt"), default="json",
+        help="json: wants file with the exact printings of expansion-limited wants; "
+             "txt: plain 'qty name' decklist (default: %(default)s)")
+    parser.add_argument(
+        "--db", type=Path, default=Path("var/output/cardmarket_offers.db"),
+        help="offers DB whose known products resolve a want's expansions to links "
+             "(default: %(default)s)")
+    parser.add_argument(
+        "--no-live-search", action="store_true",
+        help="never search Cardmarket for expansions missing from --db; such wants "
+             "are listed under 'unresolved' instead")
+    parser.add_argument(
         "--no-export", action="store_true",
-        help="do not write the per-list decklist files")
+        help="do not write the per-list files")
     parser.add_argument(
         "--max-pages", type=int, default=0,
         help="read only the first N pages; 0 means all (default: %(default)s)")
@@ -111,6 +127,35 @@ def _build_parser() -> argparse.ArgumentParser:
              "(0 means indefinitely; default: %(default)s)")
     parser.add_argument("--verbose", action="store_true")
     return parser
+
+
+class _LiveSearch:
+    """Search Cardmarket for a card's expansions, opening the browser only when asked."""
+
+    def __init__(self, args: argparse.Namespace) -> None:
+        self._args = args
+        self._scraper: CardmarketShoppingScraper | None = None
+
+    def lookup(self, card_name: str):
+        if self._scraper is None:
+            args = self._args
+            self._scraper = CardmarketShoppingScraper(
+                use_browser=True,
+                browser_headless=args.headless,
+                browser_profile=args.browser_profile,
+                browser_wait=args.browser_wait,
+                challenge_wait=args.challenge_wait,
+                chrome_executable=args.chrome_executable,
+                chrome_cdp_url=args.chrome_cdp_url or (
+                    "http://127.0.0.1:9222" if args.launch_chrome else None),
+                launch_chrome=args.launch_chrome,
+                chrome_user_data_dir=args.chrome_user_data_dir)
+        _log.info("Searching Cardmarket for the expansions of %r", card_name)
+        return self._scraper.search_expansions(card_name)
+
+    def close(self) -> None:
+        if self._scraper is not None:
+            self._scraper.close()
 
 
 def _parse_filters(values: list[str]) -> dict[str, list[str]]:
@@ -173,11 +218,29 @@ def main(argv: list[str] | None = None) -> int:
 
     if not args.no_export:
         args.export_dir.mkdir(parents=True, exist_ok=True)
-        for wants_list in report["lists"]:
-            slug = re.sub(r"[^a-zA-Z0-9]+", "-", wants_list["name"]).strip("-") or "list"
-            path = args.export_dir / f"{slug}.txt"
-            path.write_text(wants_list["decklist"], encoding="utf-8")
-            _log.info("Wrote list %r to %s", wants_list["name"], path)
+        live = None if args.no_live_search else _LiveSearch(args)
+        lookups = [database_lookup(args.db)] + ([live.lookup] if live else [])
+        try:
+            for wants_list in report["lists"]:
+                slug = re.sub(r"[^a-zA-Z0-9]+", "-", wants_list["name"]).strip("-") or "list"
+                if args.export_format == "txt":
+                    path = args.export_dir / f"{slug}.txt"
+                    path.write_text(wants_list["decklist"], encoding="utf-8")
+                else:
+                    path = args.export_dir / f"{slug}.json"
+                    wants_json = build_wants_json(
+                        wants_list, lookups, scraped_at=report["scraped_at"])
+                    path.write_text(
+                        json.dumps(wants_json, indent=2, ensure_ascii=False) + "\n",
+                        encoding="utf-8")
+                    restricted = sum(1 for card in wants_json["cards"] if "printings" in card)
+                    _log.info(
+                        "List %r: %d wants limited to expansions, %d unresolved",
+                        wants_list["name"], restricted, len(wants_json["unresolved"]))
+                _log.info("Wrote list %r to %s", wants_list["name"], path)
+        finally:
+            if live:
+                live.close()
 
     for wants_list in report["lists"]:
         _log.info(

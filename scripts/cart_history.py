@@ -30,6 +30,7 @@ import json
 from pathlib import Path
 
 from mtg.deck import market_db
+from mtg.deck.list_name import list_name
 from mtg.deck.market_wizard import DEFAULT_TRACKED_FROM
 
 
@@ -161,7 +162,7 @@ def main(argv: list[str] | None = None) -> int:
             _print_shipping(market_db.shipping_history(conn, tracked_from=args.tracked_from),
                             sellers=args.sellers, country=args.country)
         else:
-            source = Path(args.source).stem if args.source else None
+            source = list_name(args.source) if args.source else None
             _print_runs(market_db.cart_runs(conn, source=source, limit=args.limit))
     finally:
         conn.close()

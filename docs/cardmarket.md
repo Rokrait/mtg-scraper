@@ -281,7 +281,7 @@ PYTHONPATH=. .venv/bin/python scripts/scrape_cardmarket_wants.py \
 PYTHONPATH=. .venv/bin/python scripts/scrape_cardmarket_user_offers.py \
   --user Iranoctis --user AnotherShop \
   --filter idLanguages=1 --filter condition=5 --filter sortBy=price_asc \
-  --wants-file export/new.txt --launch-chrome \
+  --wants-file export/051126/new.json --launch-chrome \
   --output var/output/cardmarket_seller_search.json
 ```
 
@@ -294,12 +294,40 @@ scrapes each list page (`/Magic/Wants/<id>`). `--list NAME` restricts the run to
 the named list(s); `--name` adds a legacy `name=` filter; pass a single list URL
 with `--url` to scrape just that list.
 
-Each list is exported to `export/<list>.txt` as a decklist (`qty name` per line,
-sorted by name, like `vision/itm/<id>/decklist.txt`); the file is rewritten on
-every run, so it is always current. `--export-dir DIR` changes the directory and
-`--no-export` skips it. `--output …json` writes the full report (per-list counts,
-total cards, expansions); a non-`.json` `--output` writes the tab-separated
-`qty<TAB>name` form that feeds `scrape_cardmarket_user_offers.py --wants-file`.
+Each list is exported to `export/<DDMMYY>/<list>.json` (`just wants` creates the
+dated folder; the file is rewritten on every run). It is a JSON wants file the
+buying workflow reads directly (`just add export/051126/new.json`):
+
+```json
+{
+  "list": "new",
+  "cards": [
+    {"name": "Nix", "quantity": 4},
+    {"name": "Three Steps Ahead", "quantity": 4,
+     "expansions": ["Outlaws of Thunder Junction", "Outlaws of Thunder Junction: Extras",
+                    "Outlaws of Thunder Junction: Promos Version 1",
+                    "Outlaws of Thunder Junction: Promos Version 2"],
+     "printings": ["https://www.cardmarket.com/en/Magic/Products/Singles/Outlaws-of-Thunder-Junction/Three-Steps-Ahead",
+                   "…-Extras/Three-Steps-Ahead", "…-Promos/Three-Steps-Ahead-V1", "…-Promos/Three-Steps-Ahead-V2"]}
+  ],
+  "unresolved": []
+}
+```
+
+- **Any expansion** (`Any` on Cardmarket): just `name` and `quantity`; every printing counts.
+- **Limited to expansions**: `printings` holds the exact product link of each
+  expansion. The `quantity` copies may be bought from **any mix** of them (4 copies
+  = 1 + 1 + 2, or 3 + 1, ...). A `... Version N` expansion maps to the `-VN` link.
+- **Resolving**: expansion names are matched against `--db` (the offers DB) first;
+  expansions it does not know are searched live on Cardmarket (`--no-live-search`
+  skips that). A limited want that cannot be resolved is **never** exported as "any
+  printing": it goes to `unresolved` (with a warning) and is not bought. If only some
+  expansions resolve, the card keeps those and lists the rest under `missing`.
+- `--export-format txt` writes the old `qty name` decklist instead (no expansions),
+  `--export-dir DIR` changes the folder and `--no-export` skips it.
+- `--output …json` writes the full report (per-list counts, `cards` with
+  `expansions`); a non-`.json` `--output` writes the tab-separated `qty<TAB>name`
+  form that feeds `scrape_cardmarket_user_offers.py --wants-file`.
 
 ## Cardmarket buying workflow (list → cart)
 
@@ -359,7 +387,7 @@ same account.
 (exact printings, a repeated link = one more copy):
 
 ```bash
-PYTHONPATH=. .venv/bin/python scripts/scrape_cardmarket_offers.py --wants-file export/new.txt --launch-chrome
+PYTHONPATH=. .venv/bin/python scripts/scrape_cardmarket_offers.py --wants-file export/051126/new.json --launch-chrome
 PYTHONPATH=. .venv/bin/python scripts/scrape_cardmarket_offers.py --links-file export/auction.txt --launch-chrome
 ```
 
@@ -478,7 +506,7 @@ PYTHONPATH=. .venv/bin/python scripts/scrape_cardmarket_offers.py \
 
 # every card of an exported wants list
 PYTHONPATH=. .venv/bin/python scripts/scrape_cardmarket_offers.py \
-  --wants-file export/new.txt --launch-chrome \
+  --wants-file export/051126/new.json --launch-chrome \
   --db var/output/cardmarket_offers.db
 
 # exact printings: one Cardmarket link per line, a repeated link = one more copy

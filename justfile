@@ -59,6 +59,18 @@ empty-cart:
 chrome:
     make --no-print-directory chrome
 
+# Export your Cardmarket wants lists to export/<DDMMYY>/<list>.json: `just wants` (all) or `just wants Wishlist new`
+wants *lists:
+    make --no-print-directory wants LISTS="{{lists}}"
+
+# Export just the "Wishlist" wants list to export/<DDMMYY>/Wishlist.json
+wishlist:
+    make --no-print-directory wants LISTS="Wishlist"
+
+# One-time: copy your normal Chrome profile (Cardmarket login) into the scraper profile; quit Chrome first
+wants-profile:
+    make --no-print-directory wants-profile
+
 test:
     make --no-print-directory test
 

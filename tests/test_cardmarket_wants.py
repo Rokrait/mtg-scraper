@@ -36,13 +36,38 @@ NAME_PREFIX_HTML = """
 
 def test_parses_wants_table_name_and_amount():
     entries = parse_wants_table(BeautifulSoup(WANTS_HTML, "lxml"))
-    assert entries[0] == WantedEntry("New Card", 3, "Some Set")
-    assert entries[1] == WantedEntry("Another", 1, None)
+    assert entries[0] == WantedEntry("New Card", 3, ("Some Set",))
+    assert entries[1] == WantedEntry("Another", 1, ())
+
+
+MULTI_EXPANSION_HTML = """
+<table id="WantsListTable"><tbody>
+  <tr><td class="name"><a href="/en/Magic/Products/Singles/X/Three-Steps-Ahead">Three Steps Ahead</a></td>
+    <td class="expansion">Outlaws of Thunder Junction<br>Outlaws of Thunder Junction: Extras<br>
+      Outlaws of Thunder Junction: Promos Version 1</td>
+    <td data-amount="4">4</td></tr>
+  <tr><td class="name"><a href="/en/Magic/Products/Singles/Y/Nix">Nix</a></td>
+    <td class="expansion">Any</td><td data-amount="4">4</td></tr>
+  <tr><td class="name"><a href="/en/Magic/Products/Singles/Z/Boltfire">Boltfire</a></td>
+    <td><span class="expansion"><span>Masters 25</span><span>Time Spiral</span></span></td>
+    <td data-amount="1">1</td></tr>
+</tbody></table>
+"""
+
+
+def test_keeps_several_expansions_of_one_want_apart():
+    entries = parse_wants_table(BeautifulSoup(MULTI_EXPANSION_HTML, "lxml"))
+    assert entries[0] == WantedEntry("Three Steps Ahead", 4, (
+        "Outlaws of Thunder Junction",
+        "Outlaws of Thunder Junction: Extras",
+        "Outlaws of Thunder Junction: Promos Version 1"))
+    assert entries[1] == WantedEntry("Nix", 4, ())  # "Any" means no restriction
+    assert entries[2].expansions == ("Masters 25", "Time Spiral")
 
 
 def test_falls_back_to_amount_in_name_cell():
     entries = parse_wants_table(BeautifulSoup(NAME_PREFIX_HTML, "lxml"))
-    assert entries == [WantedEntry("Some Card", 4, None)]
+    assert entries == [WantedEntry("Some Card", 4, ())]
 
 
 def test_returns_empty_without_the_table():
@@ -88,7 +113,7 @@ def test_parses_wants_table_from_section():
            "<td class='name'><a href='/en/Magic/Cards/Adarkar-Wastes'>Adarkar Wastes</a></td>" \
            "</tr></tbody></table></section>"
     entries = parse_wants_table(BeautifulSoup(html, "lxml"))
-    assert entries == [WantedEntry("Adarkar Wastes", 2, None)]
+    assert entries == [WantedEntry("Adarkar Wastes", 2, ())]
 
 
 def test_decklist_text_is_sorted_and_space_separated():

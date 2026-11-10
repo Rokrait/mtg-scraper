@@ -38,6 +38,7 @@ from datetime import datetime
 from pathlib import Path
 
 from mtg.deck import market_db
+from mtg.deck.list_name import list_name
 from mtg.deck.scrapers.cardmarket_base import DEFAULT_CHROME_PROFILE
 from mtg.deck.scrapers.cardmarket_cart import CardmarketCart
 from scripts import cardmarket_cart, shopping_wizard
@@ -101,7 +102,7 @@ class _Rounds:
         self.wizard_args = wizard_args
         self.list_path = args.wants_file or args.links_file
         self.list_flag = "--wants-file" if args.wants_file else "--links-file"
-        self.name = args.name or self.list_path.stem
+        self.name = args.name or list_name(self.list_path)
         self.chrome = ["--chrome-cdp-url", args.chrome_cdp_url,
                        "--chrome-user-data-dir", args.chrome_user_data_dir]
 

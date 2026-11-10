@@ -61,7 +61,8 @@ class WantedEntry:
 
     name: str
     quantity: int
-    expansion: str | None = None
+    # Expansions the want is restricted to; empty means "Any" (every printing).
+    expansions: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -73,6 +74,23 @@ class WantsList:
     url: str
     wants_count: int | None = None
     cards_count: int | None = None
+
+
+def _expansion_names(tag) -> tuple[str, ...]:
+    """The expansions of a wants row; one per line/element, ``Any`` means none.
+
+    A want can be limited to several expansions at once.  Joining the cell's
+    text with spaces would run them together ("Masters 25 Time Spiral"), so the
+    text nodes are kept apart and split on line breaks.
+    """
+    attribute = tag.get("data-expansion-name")
+    parts = [attribute] if attribute else tag.get_text("\n").splitlines()
+    names: list[str] = []
+    for part in parts:
+        name = clean_text(part)
+        if name and name.casefold() != "any" and name not in names:
+            names.append(name)
+    return tuple(names)
 
 
 def parse_wants_table(soup: BeautifulSoup) -> list[WantedEntry]:
@@ -110,14 +128,10 @@ def parse_wants_table(soup: BeautifulSoup) -> list[WantedEntry]:
             match = re.search(r"\b(\d+)\b", name_cell.get_text(" ", strip=True))
             quantity = int(match.group(1)) if match else 1
 
-        expansion = None
         expansion_tag = row.select_one("[data-expansion-name], td.expansion, [class*='expansion']")
-        if expansion_tag is not None:
-            expansion = clean_text(
-                expansion_tag.get("data-expansion-name")
-                or expansion_tag.get_text(" ", strip=True)) or None
+        expansions = _expansion_names(expansion_tag) if expansion_tag is not None else ()
 
-        entries.append(WantedEntry(name, quantity, expansion))
+        entries.append(WantedEntry(name, quantity, expansions))
     return entries
 
 
@@ -159,6 +173,14 @@ def parse_wants_lists(soup: BeautifulSoup, base_url: str = WANTS_URL) -> list[Wa
             wants_count=wants_count,
             cards_count=cards_count))
     return lists
+
+
+def entry_report(entry: WantedEntry) -> dict:
+    """An entry for the JSON report: ``expansions`` plus the legacy joined ``expansion``."""
+    card = asdict(entry)
+    card["expansions"] = list(entry.expansions)
+    card["expansion"] = " | ".join(entry.expansions) or None
+    return card
 
 
 def decklist_text(entries: list[WantedEntry]) -> str:
@@ -352,7 +374,7 @@ class CardmarketWantsScraper(CardmarketFetcher):
                 break
             soup = self._fetch_page(self._list_page_url(wants_list.url, page))
             for entry in parse_wants_table(soup):
-                key = (normalize_card_name(entry.name), entry.quantity, entry.expansion)
+                key = (normalize_card_name(entry.name), entry.quantity, entry.expansions)
                 if key not in seen:
                     seen.add(key)
                     entries.append(entry)
@@ -375,7 +397,7 @@ class CardmarketWantsScraper(CardmarketFetcher):
                     "List %r: %d wants (%d cards) from %s",
                     wants_list.name, len(entries), sum(e.quantity for e in entries), wants_list.url)
                 for entry in entries:
-                    card = asdict(entry)
+                    card = entry_report(entry)
                     card["list"] = wants_list.name
                     combined_cards.append(card)
                 reports.append({
@@ -384,7 +406,7 @@ class CardmarketWantsScraper(CardmarketFetcher):
                     "total_cards": sum(entry.quantity for entry in entries),
                     "text": text,
                     "decklist": decklist_text(entries),
-                    "cards": [asdict(entry) for entry in entries],
+                    "cards": [entry_report(entry) for entry in entries],
                 })
 
             if not reports:
@@ -416,6 +438,7 @@ __all__ = [
     "WantsList",
     "CardmarketWantsScraper",
     "decklist_text",
+    "entry_report",
     "parse_wants_table",
     "parse_wants_lists",
 ]

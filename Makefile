@@ -19,12 +19,16 @@ CHROME ?= /Applications/Google Chrome.app/Contents/MacOS/Google Chrome
 CHROME_PROFILE ?= $(CURDIR)/var/cardmarket-chrome-profile
 CDP := http://127.0.0.1:$(CDP_PORT)
 
-NAME = $(basename $(notdir $(LIST)))
+# Plans and cart fills are named after the list; a list in a subfolder (the dated
+# `export/051126/new.json`, a folder starting with a digit) is prefixed with it
+# (`051126-new`), like mtg/deck/list_name.py.
+LIST_DIR = $(notdir $(patsubst %/,%,$(dir $(LIST))))
+NAME = $(if $(filter 0% 1% 2% 3% 4% 5% 6% 7% 8% 9%,$(LIST_DIR)),$(LIST_DIR)-)$(basename $(notdir $(LIST)))
 # JSON and semicolon rows are wants lists; pure links use --links-file.
 LIST_FLAG = $$(if [ "$(suffix $(LIST))" = ".json" ]; then echo --wants-file; elif grep -v '^[[:space:]]*\#' "$(LIST)" | grep -q ';'; then echo --wants-file; elif grep -qs 'cardmarket\.com/' "$(LIST)"; then echo --links-file; else echo --wants-file; fi)
 
 .DEFAULT_GOAL := help
-.PHONY: help chrome check-list scrape refresh price plan cart add best replan history shipping empty-cart cart-status test
+.PHONY: help chrome wants wants-profile check-list scrape refresh price plan cart add best replan history shipping empty-cart cart-status test
 
 help:
 	@echo "Cardmarket buying workflow (LIST = wants file or links file)"
@@ -45,6 +49,8 @@ help:
 	@echo "  make cart-status                   what is in the cart now"
 	@echo "  make empty-cart                    empty the cart"
 	@echo "  make chrome                        start the scraper Chrome"
+	@echo "  make wants [LISTS=\"Wishlist new\"]  export your Cardmarket wants lists to export/<DDMMYY>/<list>.json"
+	@echo "  make wants-profile                 copy your real Chrome profile (login), quit Chrome first"
 	@echo "  make test"
 
 # The scraper's own Chrome (profile + port 9222); log in to Cardmarket once.
@@ -59,6 +65,19 @@ chrome:
 			>/dev/null 2>&1 & \
 		for _ in $$(seq 1 30); do curl -fsS "$(CDP)/json/version" >/dev/null 2>&1 && break; sleep 1; done; \
 	fi
+
+# Export the signed-in Cardmarket wants lists to export/<DDMMYY>/<list>.json (+ report json).
+# LISTS = space-separated list names (default: every list). ARGS go to the script
+# (a later --export-dir in ARGS overrides the dated folder).
+wants: chrome
+	$(RUN) scripts/scrape_cardmarket_wants.py --browser --chrome-cdp-url $(CDP) \
+		$(foreach l,$(LISTS),--list "$(l)") \
+		--export-dir "export/$$(date +%d%m%y)" \
+		--output var/output/cardmarket_wants.json $(ARGS)
+
+# One-time: copy your normal Chrome profile (logins) into the scraper profile.
+wants-profile:
+	$(RUN) scripts/scrape_cardmarket_wants.py --copy-chrome-profile $(ARGS)
 
 check-list:
 	@if [ -z "$(LIST)" ] || [ ! -f "$(LIST)" ]; then \

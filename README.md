@@ -39,14 +39,26 @@ just best export/new3.csv    # plan + fill in up to 3 rounds, keep the cheapest 
 just replan export/new3.csv  # empty cart, plan with the shipping just learned, fill
 just history                 # planned vs real of every cart fill (--run N: details)
 just shipping                # shipping seen per country (--sellers --country Austria)
+just wants-profile           # one-time: copy your Chrome login (quit Chrome first)
+just wishlist                # export the "Wishlist" wants list -> export/<DDMMYY>/Wishlist.json
+just wants                   # export every wants list -> export/<DDMMYY>/<list>.json
+just wants new next          # export only the named wants lists
+just add export/<DDMMYY>/new.json   # buy a scraped wants list (limited-expansion wants included)
 just cart-status             # what is in the cart
 just empty-cart              # empty the cart
 just --list                  # all recipes
 ```
 
+  
 `make` has the same targets: `make scrape LIST=export/new3.csv`,
 `make plan LIST=...`, `make cart LIST=...`, `make add LIST=...`, etc. Extra
 script options go after the list: `just plan export/new3.csv --shipping 4`.
+
+Every recipe takes the JSON lists `just wants` writes, e.g.
+`just add export/051126/new.json`. Plans and cart fills are named after the list,
+with its folder as a prefix (`var/output/plans/051126-new.json`), so lists of
+different days never overwrite each other; lists directly in `export/` keep their
+plain name (`export/new3.csv` -> `new3`).
 
 A list is a **wants file** (`qty name` lines, `qty;name[;link]` rows, or a
 `.json` list with optional alternative `printings`) or a **links file** (one
