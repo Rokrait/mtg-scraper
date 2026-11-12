@@ -166,3 +166,6 @@ edhrec-tags-sitemap:
 
 edhrec-status:
 	@$(RUN) scripts/scrape_edhrec.py --status $(ARGS)
+
+edhrec-ingest:
+	cd ../mtg-db && python3 -m mtg_artdb ingest-edhrec $(ARGS)

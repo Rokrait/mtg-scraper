@@ -89,3 +89,7 @@ edhrec-tags-sitemap *args:
 # EDHREC: progress of both crawls (done / missing / remaining)
 edhrec-status:
     make --no-print-directory edhrec-status
+
+# EDHREC: upsert the scraped cards and tag pages into mtg-db data/providers/providers.db (safe to rerun)
+edhrec-ingest *args:
+    cd ../mtg-db && python3 -m mtg_artdb ingest-edhrec {{args}}
