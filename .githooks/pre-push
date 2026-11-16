@@ -1,0 +1,54 @@
+#!/usr/bin/env python3
+"""Reject pushed histories containing Git blobs of 100 MB or larger."""
+
+import os
+import subprocess
+import sys
+
+LIMIT = 100_000_000
+
+
+def main():
+    tips = []
+    for line in sys.stdin:
+        fields = line.split()
+        if len(fields) != 4:
+            print("Size check: malformed pre-push input; push blocked.", file=sys.stderr)
+            return 1
+        oid = fields[1]
+        if oid and set(oid) != {"0"}:
+            tips.append(oid)
+    if not tips:
+        return 0
+    env = dict(os.environ, GIT_NO_REPLACE_OBJECTS="1")
+    try:
+        objects = subprocess.check_output(
+            ["git", "rev-list", "--objects", *sorted(set(tips)), "--"],
+            env=env,
+        )
+        sizes = subprocess.check_output(
+            ["git", "cat-file", "--batch-check=%(objecttype) %(objectname) %(objectsize) %(rest)"],
+            input=objects,
+            env=env,
+        )
+    except (OSError, subprocess.CalledProcessError) as error:
+        print(f"Size check could not finish; push blocked: {error}", file=sys.stderr)
+        return 1
+    oversized = []
+    for line in sizes.decode("utf-8", errors="replace").splitlines():
+        fields = line.split(" ", 3)
+        if len(fields) < 3 or fields[0] != "blob":
+            continue
+        if int(fields[2]) >= LIMIT:
+            oversized.append((int(fields[2]), fields[3] if len(fields) == 4 else fields[1]))
+    if oversized:
+        print("Push blocked: every Git file version must be smaller than 100,000,000 bytes.", file=sys.stderr)
+        for size, path in sorted(oversized, reverse=True):
+            print(f"  {size:,} bytes  {path}", file=sys.stderr)
+        print("Removing a file in a later commit does not remove its historical versions.", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
