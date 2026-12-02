@@ -20,6 +20,11 @@ Examples from the mtg-scraper directory::
 
     PYTHONPATH=. .venv/bin/python scripts/scrape_edhrec.py --db-cards --limit 25 --shuffle 1
     PYTHONPATH=. .venv/bin/python scripts/scrape_edhrec.py --all-tags --limit 25 --shuffle 1
+
+    # normal run: resume (only pages without a file or not known-missing)
+    PYTHONPATH=. .venv/bin/python scripts/scrape_edhrec.py --db-cards
+    # force: re-scrape every page, including ones that already have a file
+    PYTHONPATH=. .venv/bin/python scripts/scrape_edhrec.py --db-cards --force
 """
 
 from __future__ import annotations
@@ -54,7 +59,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--limit", type=int, default=None, help="request at most N pages per mode this run")
     parser.add_argument("--shuffle", type=int, default=None, metavar="SEED",
                         help="random order (for test runs on a sample)")
-    parser.add_argument("--refresh", action="store_true", help="rescrape pages that already have a file")
+    parser.add_argument("-f", "--force", "--refresh", dest="refresh", action="store_true",
+                        help="force re-scrape of pages that already have a file (all pages; --refresh is a synonym)")
     parser.add_argument("--retry-missing", action="store_true", help="retry pages listed as missing")
     parser.add_argument("--output-dir", type=Path, default=ed.DEFAULT_OUTPUT_DIR,
                         help=f"output directory (default: {ed.DEFAULT_OUTPUT_DIR})")

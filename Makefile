@@ -150,7 +150,7 @@ test:
 
 # EDHREC metadata (cards from the mtg-db, tag pages from edhrec-links.tsv), 1 request/s.
 # Resumable: finished pages are skipped. ARGS go to scripts/scrape_edhrec.py
-# (e.g. ARGS="--limit 25 --shuffle 1", --retry-missing, --refresh, --delay 2).
+# (e.g. ARGS="--limit 25 --shuffle 1", --retry-missing, -f/--force, --delay 2).
 EDHREC_OUT := var/output/edhrec
 
 edhrec-cards:

@@ -75,10 +75,11 @@ test:
     make --no-print-directory test
 
 # EDHREC: scrape every card of the mtg-db (1 req/s, resumable): `just edhrec-cards`, test: `just edhrec-cards --limit 25 --shuffle 1`
+# `just edhrec-cards -f` forces a re-scrape of every existing page (`--force`, synonym `--refresh`)
 edhrec-cards *args:
     make --no-print-directory edhrec-cards ARGS="{{args}}"
 
-# EDHREC: scrape every tag page incl. colour and budget/expensive variants (resumable)
+# EDHREC: scrape every tag page incl. colour and budget/expensive variants (resumable, -f to force all)
 edhrec-tags *args:
     make --no-print-directory edhrec-tags ARGS="{{args}}"
 
