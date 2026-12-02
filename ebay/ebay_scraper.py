@@ -32,10 +32,13 @@ import sqlite3
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from html.parser import HTMLParser
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any, Optional
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlparse, urlunparse
+from urllib.parse import urlsplit
 
 try:
     import requests
@@ -61,6 +64,7 @@ except ModuleNotFoundError as exc:  # keep parsing/help/imports usable before op
 
 DEFAULT_OUT = Path("data")
 DEFAULT_PROFILE = Path("browser_profile")
+BROWSERS = ("chrome", "firefox")
 DEFAULT_DB = DEFAULT_OUT / "ebay.db"
 MARKETPLACE = "www.ebay.de"
 CHROME_USER_DATA = Path.home() / "Library/Application Support/Google/Chrome"
@@ -98,14 +102,6 @@ USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 )
-
-STEALTH_JS = """
-Object.defineProperty(navigator, 'webdriver', {get: () => undefined});
-Object.defineProperty(navigator, 'languages', {get: () => ['de-DE', 'de', 'en-US', 'en']});
-Object.defineProperty(navigator, 'plugins', {get: () => [1, 2, 3, 4, 5]});
-window.chrome = window.chrome || {runtime: {}};
-Object.defineProperty(navigator, 'connection', {get: () => ({effectiveType: '4g', rtt: 50, downlink: 10, saveData: false})});
-"""
 
 # JS snippets run inside the page / description frame
 EXTRACT_PAGE = """
@@ -209,32 +205,57 @@ EXTRACT_WATCHLIST_IDS = """
 """
 
 SCROLL_ALL_JS = """
-() => {
+(reset = false) => {
   let n = 0;
-  const els = [...document.querySelectorAll('*')].filter(e =>
-    e.scrollHeight > e.clientHeight + 50 && e.scrollTop + e.clientHeight < e.scrollHeight - 50
-  );
-  for (const el of els) { el.scrollTop = el.scrollHeight; n++; }
-  window.scrollTo(0, document.body.scrollHeight);
+  const els = new Set([document.scrollingElement,
+    ...[...document.querySelectorAll('*')].filter(e =>
+      e.clientHeight > 0 && e.scrollHeight > e.clientHeight + 50 &&
+      /auto|scroll/.test(getComputedStyle(e).overflowY))]);
+  for (const el of els) {
+    if (!el) continue;
+    const before = el.scrollTop;
+    el.scrollTop = reset ? 0 : before + Math.max(1, el.clientHeight * 0.75);
+    if (el.scrollTop !== before) n++;
+  }
   return n;
 }
 """
 
+WATCHLIST_NEXT_SELECTOR = (
+    'a[rel~="next"], .pagination__next, [data-testid="pagination-next"], '
+    'a[aria-label="Next page"], button[aria-label="Next page"], '
+    'a[aria-label="Nächste Seite"], button[aria-label="Nächste Seite"], '
+    'a[aria-label="Weiter"], button[aria-label="Weiter"]'
+)
+
+
+class _WatchlistInputParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.ids: list[str] = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "input":
+            for key, value in attrs:
+                if key in {"item-id", "data-itemid"} and re.fullmatch(r"\d{10,13}", value or ""):
+                    self.ids.append(value)
+
 
 async def extract_watchlist_ids(page: Page) -> list[str]:
     """Collect item ids from the bulk-edit checkboxes of watch cards only."""
-    ids: set[str] = set()
+    ids: list[str] = []
     try:
-        ids.update(await page.evaluate(EXTRACT_WATCHLIST_IDS))
+        ids.extend(await page.evaluate(EXTRACT_WATCHLIST_IDS))
     except Exception:
         pass
     if not ids:
         try:
-            html = await page.content()
-            ids.update(re.findall(r"item-id=(\d{10,13})", html))
+            parser = _WatchlistInputParser()
+            parser.feed(await page.content())
+            ids.extend(parser.ids)
         except Exception:
             pass
-    return list(ids)
+    return list(dict.fromkeys(ids))
 
 
 def normalize_url(url: str) -> Optional[str]:
@@ -449,8 +470,43 @@ def copy_chrome_profile(source: Path, dest: Path) -> None:
     print(f"done. login state copied to {dest}/")
 
 
-async def open_context(p: async_playwright, profile_dir: Path, headful: bool) -> BrowserContext:
-    if chrome_profile_in_use(profile_dir):
+def browser_profile(browser: str, profile: Optional[Path], default: Path = DEFAULT_PROFILE) -> Path:
+    if browser not in BROWSERS:
+        raise ValueError(f"unsupported browser: {browser}")
+    return (profile if profile is not None else (
+        default if browser == "chrome" else default.with_name(default.name + "_firefox")
+    )).expanduser()
+
+
+def require_supported_firefox() -> None:
+    """Avoid the old bundled Firefox's macOS app-data access failure.
+
+    See https://github.com/microsoft/playwright/issues/42768. Creating a
+    different -profile directory does not fix that shared app-data lookup.
+    """
+    if sys.platform != "darwin":
+        return
+    try:
+        installed = version("playwright")
+    except PackageNotFoundError:
+        return  # require_playwright supplies the missing-dependency message.
+    match = re.match(r"(\d+)\.(\d+)", installed)
+    if match and tuple(map(int, match.groups())) < (1, 65):
+        raise RuntimeError(
+            f"Playwright {installed} bundles Firefox with a known macOS profile-startup bug. "
+            "Upgrade with `python -m pip install 'playwright==1.65.2'`, then run "
+            "`python -m playwright install firefox`. Your existing profile can be kept."
+        )
+
+
+async def open_context(
+    p: async_playwright, profile_dir: Path, headful: bool, browser: str = "chrome",
+) -> BrowserContext:
+    if browser not in BROWSERS:
+        raise ValueError(f"unsupported browser: {browser}")
+    if browser == "firefox":
+        require_supported_firefox()
+    if browser == "chrome" and chrome_profile_in_use(profile_dir):
         raise RuntimeError(
             f"Chrome is currently using profile {profile_dir} — close Chrome first"
         )
@@ -459,85 +515,116 @@ async def open_context(p: async_playwright, profile_dir: Path, headful: bool) ->
             f"Chrome blocks automation on its default profile ({CHROME_USER_DATA}). "
             f"Run: python ebay_scraper.py --copy-profile"
         )
-    try:
-        return await p.chromium.launch_persistent_context(
-            str(profile_dir),
+    if browser == "firefox" and ((profile_dir / "Local State").exists() or (profile_dir / "Default" / "Preferences").exists()):
+        raise RuntimeError("Firefox cannot use a Chrome profile; omit --profile to use its separate default profile")
+    if browser == "chrome" and ((profile_dir / "prefs.js").exists() or (profile_dir / "compatibility.ini").exists()):
+        raise RuntimeError("Chrome cannot use a Firefox profile; omit --profile to use its separate default profile")
+    options: dict[str, Any] = {
+        "headless": not headful,
+        "locale": "de-DE",
+        "viewport": {"width": 1440, "height": 900},
+    }
+    if browser == "chrome":
+        options.update(
             channel="chrome",
-            headless=not headful,
-            args=["--disable-blink-features=AutomationControlled"],
+            chromium_sandbox=True,
             ignore_default_args=["--use-mock-keychain", "--password-store=basic"],
-            locale="de-DE",
-            user_agent=USER_AGENT,
-            viewport={"width": 1440, "height": 900},
         )
+    engine = p.chromium if browser == "chrome" else p.firefox
+    try:
+        return await engine.launch_persistent_context(str(profile_dir), **options)
     except Exception as e:
-        if "ProcessSingleton" in str(e) or "profile is already in use" in str(e):
+        if "ProcessSingleton" in str(e) or "profile is already in use" in str(e) or "already running" in str(e):
             raise RuntimeError(
-                f"Chrome is currently using profile {profile_dir} — close Chrome first"
+                f"{browser.capitalize()} is currently using profile {profile_dir} — close that browser first"
             ) from None
-        raise
+        if browser == "firefox" and "Executable doesn't exist" in str(e):
+            raise RuntimeError("Firefox for Playwright is not installed. Run: python -m playwright install firefox") from None
+        detail = str(e).splitlines()[0] if str(e) else type(e).__name__
+        raise RuntimeError(
+            f"{browser.capitalize()} could not start with profile {profile_dir}: {detail}. "
+            "Check that this profile is accessible and not open in another browser process."
+        ) from e
 
 
-async def login(profile_dir: Path, site: str) -> None:
-    """Open real Chrome with a persistent profile, let the user log in."""
+async def login(profile_dir: Path, site: str, browser: str = "chrome") -> None:
+    """Open the selected browser with a persistent profile for interactive login."""
     require_playwright()
-    print(f"Opening real Chrome on {site}. Log in to your eBay account.")
+    browser_name = "Chrome" if browser == "chrome" else "Firefox"
+    print(f"Opening {browser_name} on {site}. Log in to your eBay account.")
+    print(f"{browser_name} profile: {profile_dir.resolve()}")
     print("After logging in, come back here and press Enter. (q = abort)")
     if profile_dir == CHROME_USER_DATA:
         print(f"note: using your normal Chrome profile {profile_dir}")
     async with async_playwright() as p:
-        ctx = await open_context(p, profile_dir, headful=True)
-        await ctx.add_init_script(STEALTH_JS)
-        page = await ctx.new_page()
-        await page.goto(f"https://{site}/mye/myebay/watchlist", wait_until="domcontentloaded", timeout=60000)
-        while True:
-            answer = await asyncio.to_thread(
-                input, "\n[login] logged in? Press Enter to save / q to abort: "
-            )
-            if answer.strip().lower() == "q":
-                await ctx.close()
-                sys.exit("aborted — any login you did is already saved in the profile")
-            # find a tab that is past the sign-in/challenge pages on ebay
-            ok_page = None
-            for pg in ctx.pages:
-                u = pg.url
-                if "signin" in u or "challenge" in u or "splashui" in u:
-                    continue
-                if urlsplit(u).netloc.endswith("ebay.de"):
-                    ok_page = pg
-                    break
-            if ok_page is None:
-                print("  not logged in yet — log in (or open ebay.de in the window) and press Enter again.", file=sys.stderr)
-                continue
-            # verify by opening the watchlist on the right marketplace
+        ctx = await open_context(p, profile_dir, headful=True, browser=browser)
+        try:
+            page = await ctx.new_page()
+            watchlist_url = f"https://{site}/mye/myebay/watchlist"
             try:
-                await ok_page.goto(f"https://{site}/mye/myebay/watchlist", wait_until="domcontentloaded", timeout=60000)
-                await ok_page.wait_for_timeout(4000)
-            except Exception as e:
-                print(f"  failed to open watchlist: {e}", file=sys.stderr)
-                continue
-            if "signin" in ok_page.url or "challenge" in ok_page.url or "splashui" in ok_page.url:
-                print("  eBay still shows sign-in/challenge — finish logging in first.", file=sys.stderr)
-                continue
-            break
-        # ok_page has already opened and verified the watchlist. Do not reuse
-        # the original login tab here: eBay can close that tab while opening a
-        # post-login tab, even though the persistent session is valid.
-        await ctx.close()
-        print(f"login state saved in {profile_dir}/ — every future run reuses it automatically")
+                await page.goto(watchlist_url, wait_until="domcontentloaded", timeout=60000)
+            except PWTimeoutError:
+                print(f"  initial navigation timed out; finish opening the watchlist in {browser_name}, then press Enter.",
+                      file=sys.stderr)
+            while True:
+                answer = await asyncio.to_thread(
+                    input, "\n[login] logged in? Press Enter to verify and save / q to abort: "
+                )
+                if answer.strip().lower() == "q":
+                    sys.exit("aborted — any login you did is already saved in the profile")
+
+                # Verify the shared session directly. An old sign-in tab can
+                # remain open (or be closed by eBay) after login in another tab.
+                # Its URL must not prevent us from checking the watchlist.
+                print(f"  verifying {watchlist_url}", flush=True)
+                verification_page = await ctx.new_page()
+                try:
+                    await verification_page.bring_to_front()
+                    resp = await verification_page.goto(
+                        watchlist_url, wait_until="domcontentloaded", timeout=60000
+                    )
+                    await verification_page.wait_for_timeout(4000)
+                    final_url = verification_page.url
+                    # Do not print query strings: sign-in redirects may carry
+                    # account/session tokens in them.
+                    location = urlsplit(final_url)._replace(query="", fragment="").geturl()
+                    status = resp.status if resp is not None else None
+                    print(f"  verification: HTTP {status if status is not None else 'n/a'}, {location}")
+                    check_session(final_url)
+                    if status != 200:
+                        raise RuntimeError(f"watchlist returned HTTP {status}; "
+                                           "a blocked request does not mean you are logged out")
+                    expected, actual = urlsplit(watchlist_url), urlsplit(final_url)
+                    if actual.hostname != expected.hostname or actual.path.rstrip("/") != expected.path:
+                        raise RuntimeError("watchlist verification redirected to another page")
+                    title = await verification_page.title()
+                    if re.search(r"\b(sign\s*in|einloggen|anmelden)\b", title, re.I) or await verification_page.locator(
+                        'input[type="password"]:visible'
+                    ).count():
+                        raise RuntimeError("watchlist still shows a sign-in form — finish signing in, then press Enter again")
+                    if re.search(r"pardon.*interruption|access denied|security (check|measure)|"
+                                 r"Sicherheitsprüfung|Zugriff verweigert", title, re.I):
+                        raise RuntimeError(f"eBay shows a security check; complete it in {browser_name}")
+                except Exception as exc:
+                    print(f"  verification failed: {exc}", file=sys.stderr)
+                    print("  finish signing in or complete the security check in this browser window, "
+                          "then press Enter to verify again.", file=sys.stderr)
+                    continue
+                break
+        finally:
+            # Closing the context flushes the persistent browser profile even
+            # on q, Ctrl-C, or when the original login tab no longer exists.
+            await ctx.close()
+        print(f"login state verified and saved in {profile_dir}/ — future runs reuse this profile")
 
 
 async def collect_watchlist_ids(
     ctx: BrowserContext, watchlist_url: str, max_pages: int, delay: float,
     capture_ajax: bool = False, debug_dir: Optional[Path] = None,
 ) -> list[str]:
-    """Paginate through a watchlist page and return all raw item ids found."""
-    def page_url(base: str, page_num: int) -> str:
-        parts = urlparse(base)
-        qs = [(k, v) for k, v in parse_qsl(parts.query) if k != "page"]
-        qs.append(("page", str(page_num)))
-        return urlunparse(parts._replace(query=urlencode(qs)))
-
+    """Follow eBay's Next control, collecting cards throughout lazy loading."""
+    if max_pages < 1:
+        raise ValueError("--max-pages must be at least 1")
     page = await ctx.new_page()
     ids: list[str] = []
     seen: set[str] = set()
@@ -557,30 +644,15 @@ async def collect_watchlist_ids(
         page.on("response", on_response)
 
     try:
+        log(f"watchlist page 1: loading {watchlist_url}")
+        resp = await page.goto(watchlist_url, wait_until="domcontentloaded", timeout=60000)
+        check_session(page.url)
+        if resp is None or resp.status != 200:
+            raise RuntimeError(f"HTTP {resp.status if resp else 'n/a'} for watchlist")
         for p in range(1, max_pages + 1):
-            captured.clear()
-            url = page_url(watchlist_url, p)
-            log(f"watchlist page {p}: loading {url}")
-            resp = await page.goto(url, wait_until="domcontentloaded", timeout=60000)
-            if resp is None or resp.status != 200:
-                raise RuntimeError(f"HTTP {resp.status if resp else 'n/a'} for watchlist page {p}")
-            log(f"watchlist page {p}: HTTP {resp.status}, final url: {page.url[:120]}")
-            if "signin" in page.url:
-                raise RuntimeError(
-                    "session expired or not logged in — run --login again and retry"
-                )
-            if "challenge" in page.url or "splashui" in page.url:
-                raise RuntimeError(
-                    "eBay security challenge encountered — run --login first "
-                    "(or retry; --headful may help)"
-                )
-            # scroll every scrollable container so lazy-loaded item cards render
-            log(f"watchlist page {p}: scrolling to trigger lazy loading...")
-            for _ in range(12):
-                await page.evaluate(SCROLL_ALL_JS)
-                await page.wait_for_timeout(900)
-            await page.wait_for_timeout(2000)
-            page_ids = await extract_watchlist_ids(page)
+            check_session(page.url)
+            log(f"watchlist page {p}: final url: {page.url}")
+            page_ids = await collect_visible_watchlist_ids(page)
             new = [i for i in page_ids if i not in seen]
             log(f"watchlist page {p}: found {len(page_ids)} item id(s), {len(new)} new ({len(ids)} total so far)")
             if captured:
@@ -590,19 +662,74 @@ async def collect_watchlist_ids(
                     f = d / f"watchlist_p{p}_{n}.json"
                     f.write_text(body if body else f"// empty body: {u}\n", encoding="utf-8")
                     log(f"  captured ajax: {u[:120]}")
-            if not new:
-                if p == 1 and not page_ids:
-                    log("watchlist page 1: zero item ids found — try --headful to see the browser, "
-                        "or send the page HTML via --dump-watchlist")
-                else:
-                    log(f"watchlist page {p}: no new items (end of list)")
-                break
+            if p > 1 and not new:
+                raise RuntimeError(f"watchlist page {p}: pagination did not advance; collection is incomplete")
             seen.update(new)
             ids.extend(new)
+            next_control = await watchlist_next_control(page)
+            if next_control is None:
+                if not ids:
+                    log("watchlist: zero item ids found — verify the list with --headful "
+                        "or save its HTML with --dump-watchlist")
+                log(f"watchlist: collected {len(ids)} item(s) across {p} page(s)")
+                break
+            if p == max_pages:
+                raise RuntimeError(f"watchlist has more pages after --max-pages={max_pages}; "
+                                   "increase --max-pages to collect the full list")
+            captured.clear()
             await asyncio.sleep(delay)
+            log(f"watchlist page {p + 1}: clicking Next")
+            await next_control.click(timeout=20000)
+            try:
+                await page.wait_for_function(
+                    "seen => (" + EXTRACT_WATCHLIST_IDS + ")().some(id => !seen.includes(id))",
+                    arg=list(seen), timeout=20000,
+                )
+            except PWTimeoutError as exc:
+                check_session(page.url)
+                raise RuntimeError("watchlist Next did not load new items; collection is incomplete "
+                                   "(try --headful or --dump-watchlist)") from exc
     finally:
         await page.close()
     return ids
+
+
+def check_session(url: str) -> None:
+    parts = urlsplit(url)
+    host, path = (parts.hostname or "").lower(), parts.path.lower()
+    if host.startswith("signin.") or re.search(r"/(?:signin|sign-in)(?:/|$)", path):
+        raise RuntimeError("session expired or not logged in — run --login again and retry")
+    if host.startswith(("challenge.", "splashui.")) or re.search(r"/(?:challenge|splashui)(?:/|$)", path):
+        raise RuntimeError("eBay security challenge encountered — run --login first "
+                           "(or retry with --headful)")
+
+
+async def collect_visible_watchlist_ids(page: Page) -> list[str]:
+    # Read at every viewport: virtualized cards can disappear as we scroll.
+    ids: dict[str, None] = {}
+    await page.evaluate(SCROLL_ALL_JS, True)
+    await page.wait_for_timeout(2000)
+    stable = 0
+    for _ in range(120):
+        before = len(ids)
+        ids.update(dict.fromkeys(await extract_watchlist_ids(page)))
+        moved = await page.evaluate(SCROLL_ALL_JS)
+        stable = stable + 1 if not moved and len(ids) == before else 0
+        if stable >= 3:
+            return list(ids)
+        await page.wait_for_timeout(900)
+    raise RuntimeError("watchlist scrolling did not finish; collection may be incomplete")
+
+
+async def watchlist_next_control(page: Page):
+    for control in await page.locator(WATCHLIST_NEXT_SELECTOR).all():
+        if not await control.is_visible():
+            continue
+        disabled = await control.get_attribute("aria-disabled")
+        classes = (await control.get_attribute("class") or "").split()
+        if await control.is_enabled() and disabled != "true" and not any("disabled" in c for c in classes):
+            return control
+    return None
 
 
 EXTRACT_GALLERY = """
@@ -703,6 +830,17 @@ async def extract_times(page: Page) -> dict[str, Optional[str]]:
     }
 
 
+class ListingHTTPError(RuntimeError):
+    def __init__(self, status: Optional[int], url: str):
+        self.status = status
+        super().__init__(f"HTTP {status if status is not None else 'n/a'} for {url}"
+                         + (" — eBay rejected the listing request; watchlist login may still be valid"
+                            if status in {403, 429} else ""))
+
+
+LISTING_TITLE_SELECTOR = 'h1.x-item-title__mainTitle, [data-testid="x-item-title"] h1'
+
+
 async def scrape_item(
     ctx: BrowserContext, url: str, out_dir: Path, max_images: Optional[int],
     label: Optional[str] = None,
@@ -730,13 +868,19 @@ async def scrape_item(
     }
     try:
         resp = await page.goto(url, wait_until="domcontentloaded", timeout=60000)
-        if resp is not None and resp.status == 403:
-            # eBay bot protection intermittently fires; give it a beat and reload
-            await page.wait_for_timeout(5000)
-            resp = await page.goto(url, wait_until="domcontentloaded", timeout=60000)
-        if resp is None or resp.status != 200:
-            raise RuntimeError(f"HTTP {resp.status if resp else 'n/a'} for {url}")
-        await page.wait_for_selector("h1", state="attached", timeout=20000)
+        status = resp.status if resp is not None else None
+        if status == 403:
+            # Some interstitials navigate themselves after a brief wait. Do not
+            # interrupt that with another goto or accept a generic challenge h1.
+            log("  HTTP 403: waiting up to 15s for the listing to appear")
+            try:
+                await page.wait_for_selector(LISTING_TITLE_SELECTOR, state="attached", timeout=15000)
+            except Exception as exc:
+                raise ListingHTTPError(status, url) from exc
+        elif status != 200:
+            raise ListingHTTPError(status, url)
+        check_session(page.url)
+        await page.wait_for_selector(LISTING_TITLE_SELECTOR, state="attached", timeout=20000)
         await page.wait_for_timeout(2500)
 
         # trigger lazy loading of the description iframe
@@ -751,6 +895,8 @@ async def scrape_item(
 
         record["title"] = page_data.get("title") or (
             page_data.get("product") or {}).get("name")
+        if not record["title"]:
+            raise RuntimeError(f"listing title missing for {url}; refusing to save an incomplete page")
         if page_data.get("product"):
             record.update(product_summary(page_data["product"]))
         record["seller"] = parse_seller(page_data)
@@ -797,7 +943,10 @@ async def scrape_item(
         img_dir.mkdir(parents=True, exist_ok=True)
         record["images"] = await download_images(record["image_urls"], img_dir)
     finally:
-        await page.close()
+        try:
+            await page.close()
+        except Exception:
+            pass  # A closed tab/context must not mask the original HTTP error.
     return record
 
 
@@ -1007,6 +1156,21 @@ def write_dataset(records: list[dict], out_dir: Path) -> list[Path]:
     return dirs
 
 
+@asynccontextmanager
+async def browser_context(profile_dir: Path, headful: bool, ctx=None, *, browser: str = "chrome"):
+    """Own a browser session only when the caller has not supplied one."""
+    if ctx is not None:
+        yield ctx
+        return
+    require_playwright()
+    async with async_playwright() as p:
+        owned = await open_context(p, profile_dir, headful, browser=browser)
+        try:
+            yield owned
+        finally:
+            await owned.close()
+
+
 async def run(
     targets: list[tuple[str, Optional[str]]],
     out_dir: Path,
@@ -1017,8 +1181,13 @@ async def run(
     profile_dir: Path,
     skip_existing: bool,
     db_path: Optional[Path] = None,
+    *,
+    ctx: Optional[BrowserContext] = None,
+    failed_urls: Optional[list[str]] = None,
+    browser: str = "chrome",
 ) -> list[dict]:
-    require_playwright()
+    if retries < 1:
+        raise ValueError("--retries must be at least 1")
     existing = load_existing_ids(out_dir) if skip_existing else set()
     if existing:
         print(f"found {len(existing)} already-scraped item(s) under {out_dir}/")
@@ -1027,40 +1196,45 @@ async def run(
 
     records: list[dict] = []
 
-    async with async_playwright() as p:
-        ctx = await open_context(p, profile_dir, headful)
-        await ctx.add_init_script(STEALTH_JS)
-        try:
-            for i, (url, label) in enumerate(targets, 1):
-                item_id = normalize_url(url).rsplit("/", 1)[-1]
-                if item_id in existing:
-                    log(f"[{i}/{len(targets)}] skipping (already scraped): {url}")
-                    continue
-                log(f"[{i}/{len(targets)}] scraping {url}" + (f"  [{label}]" if label else ""))
-                record = None
-                for attempt in range(1, retries + 1):
-                    try:
-                        record = await scrape_item(ctx, url, out_dir, max_images, label)
-                        break
-                    except Exception as e:
-                        print(f"  attempt {attempt} failed: {e}", file=sys.stderr)
-                        await asyncio.sleep(delay * attempt)
-                if record is None:
-                    print(f"  giving up on {url}", file=sys.stderr)
-                    continue
-                records.append(record)
-                existing.add(item_id)
-                write_dataset([record], out_dir)
-                if db_path is not None:
-                    upsert_listing(db_path, record)
-                log(f"  -> {record['title']!r} | seller={record['seller']['username']} "
-                    f"| {len(record['image_urls'])} images | desc={'yes' if record['description_html'] else 'no'}"
-                    f" | auction_end={record['auction_end'] or '-'}"
-                    f" | listing_end={record['listing_end'] or '-'}")
+    async with browser_context(profile_dir, headful, ctx, browser=browser) as ctx:
+        for i, (url, label) in enumerate(targets, 1):
+            item_id = normalize_url(url).rsplit("/", 1)[-1]
+            if item_id in existing:
+                log(f"[{i}/{len(targets)}] skipping (already scraped): {url}")
+                continue
+            log(f"[{i}/{len(targets)}] scraping {url}" + (f"  [{label}]" if label else ""))
+            record = None
+            blocked = False
+            for attempt in range(1, retries + 1):
+                try:
+                    record = await scrape_item(ctx, url, out_dir, max_images, label)
+                    break
+                except Exception as e:
+                    print(f"  attempt {attempt} failed: {e}", file=sys.stderr)
+                    blocked = blocked or (isinstance(e, ListingHTTPError) and e.status in {403, 429})
+                    if attempt < retries:
+                        backoff = max(delay, 15.0) if blocked else delay
+                        wait = backoff * 2 ** (attempt - 1)
+                        log(f"  retrying in {wait:g}s ({attempt + 1}/{retries})")
+                        await asyncio.sleep(wait)
+            if record is None:
+                print(f"  giving up on {url}", file=sys.stderr)
+                if failed_urls is not None:
+                    failed_urls.append(url)
                 if i < len(targets):
                     await asyncio.sleep(delay)
-        finally:
-            await ctx.close()
+                continue
+            records.append(record)
+            existing.add(item_id)
+            write_dataset([record], out_dir)
+            if db_path is not None:
+                upsert_listing(db_path, record)
+            log(f"  -> {record['title']!r} | seller={record['seller']['username']} "
+                f"| {len(record['image_urls'])} images | desc={'yes' if record['description_html'] else 'no'}"
+                f" | auction_end={record['auction_end'] or '-'}"
+                f" | listing_end={record['listing_end'] or '-'}")
+            if i < len(targets):
+                await asyncio.sleep(delay)
     return records
 
 
@@ -1076,9 +1250,10 @@ def main() -> None:
     parser.add_argument("--retries", type=int, default=2, help="attempts per listing (default: 2)")
     parser.add_argument("--headful", action="store_true", help="show a real browser window")
     parser.add_argument("--force", action="store_true", help="re-scrape items already in the dataset")
-    parser.add_argument("--login", action="store_true", help="open real Chrome, log in once, save state and exit")
-    parser.add_argument("--profile", type=Path, default=DEFAULT_PROFILE,
-                        help="Chrome profile dir used for login state (default: browser_profile/)")
+    parser.add_argument("--browser", choices=BROWSERS, default="chrome", help="browser engine (default: chrome)")
+    parser.add_argument("--login", action="store_true", help="open the selected browser, log in once, save state and exit")
+    parser.add_argument("--profile", type=Path,
+                        help="persistent profile (default: browser_profile/ or browser_profile_firefox/)")
     parser.add_argument("--copy-profile", action="store_true",
                         help="copy your normal Chrome profile (with its eBay login) into --profile and exit")
     parser.add_argument("--dump-watchlist", type=Path, metavar="FILE",
@@ -1091,8 +1266,11 @@ def main() -> None:
                         help="file with watchlist URLs, one per line, optional label before the URL (default file: watchlists.txt)")
     parser.add_argument("--max-pages", type=int, default=50, help="max watchlist pages to walk (default: 50)")
     args = parser.parse_args()
+    args.profile = browser_profile(args.browser, args.profile)
 
     if args.copy_profile:
+        if args.browser != "chrome":
+            parser.error("--copy-profile supports Chrome only; use --browser firefox --login for Firefox")
         copy_chrome_profile(CHROME_USER_DATA, args.profile)
         return
 
@@ -1114,9 +1292,11 @@ def main() -> None:
         elif args.urls:
             site = urlsplit(args.urls[0]).netloc
         try:
-            asyncio.run(login(args.profile, site))
+            asyncio.run(login(args.profile, site, browser=args.browser))
         except KeyboardInterrupt:
             sys.exit("\ninterrupted")
+        except RuntimeError as e:
+            sys.exit(f"error: {e}")
         return
 
     watchlists: list[tuple[Optional[str], str]] = []
@@ -1125,38 +1305,40 @@ def main() -> None:
     if args.watchlists is not None:
         watchlists += parse_watchlists_file(Path(args.watchlists))
 
-    if watchlists:
-        try:
-            targets = asyncio.run(_collect(args, watchlists))
-        except RuntimeError as e:
-            sys.exit(f"error: {e}")
-        except KeyboardInterrupt:
-            sys.exit("\ninterrupted — nothing was scraped, collection will restart cleanly next run")
-        if not targets:
-            print("nothing to scrape: watchlists are empty or all items already collected")
-            return
-    else:
-        targets = [(u, args.label) for u in parse_input_urls(args)]
-
     db_path = None if str(args.db).lower() == "none" else args.db
+    failed_urls: list[str] = []
     try:
-        records = asyncio.run(run(targets, args.out, args.delay, args.max_images, args.headful, args.retries, args.profile, skip_existing=not args.force, db_path=db_path))
+        if watchlists:
+            targets, records = asyncio.run(run_watchlists(
+                args, watchlists, skip_existing=not args.force, db_path=db_path,
+                failed_urls=failed_urls,
+            ))
+            if not targets:
+                print("nothing to scrape: watchlists are empty")
+                return
+        else:
+            targets = [(u, args.label) for u in parse_input_urls(args)]
+            records = asyncio.run(run(
+                targets, args.out, args.delay, args.max_images, args.headful,
+                args.retries, args.profile, skip_existing=not args.force,
+                db_path=db_path, failed_urls=failed_urls,
+                browser=args.browser,
+            ))
     except KeyboardInterrupt:
         sys.exit("\ninterrupted — already-scraped items are saved; rerun to continue")
-    except RuntimeError as e:
+    except (RuntimeError, ValueError) as e:
         sys.exit(f"error: {e}")
 
     if records:
         cats = {pick_category(r.get("category")) for r in records}
         print(f"\ndone: {len(records)} new listing(s) in {len(cats)} category folder(s): "
               + ", ".join(f"{args.out / c}" for c in sorted(cats)))
+    if report_failures(failed_urls, args.out):
+        sys.exit(1)
 
 
 async def _dump(args: argparse.Namespace, wurl: str) -> None:
-    require_playwright()
-    async with async_playwright() as p:
-        ctx = await open_context(p, args.profile, args.headful)
-        await ctx.add_init_script(STEALTH_JS)
+    async with browser_context(args.profile, args.headful, browser=args.browser) as ctx:
         page = await ctx.new_page()
         await page.goto(wurl, wait_until="domcontentloaded", timeout=60000)
         for _ in range(8):
@@ -1167,35 +1349,57 @@ async def _dump(args: argparse.Namespace, wurl: str) -> None:
         out = args.dump_watchlist
         out.write_text(html, encoding="utf-8")
         print(f"saved {out} ({len(html)} bytes), final url: {page.url}")
-        await ctx.close()
 
 
 async def _collect(
-    args: argparse.Namespace, watchlists: list[tuple[Optional[str], str]]
+    args: argparse.Namespace, watchlists: list[tuple[Optional[str], str]],
+    *, ctx: Optional[BrowserContext] = None,
 ) -> list[tuple[str, Optional[str]]]:
-    require_playwright()
-    async with async_playwright() as p:
-        ctx = await open_context(p, args.profile, args.headful)
-        await ctx.add_init_script(STEALTH_JS)
-        result: list[tuple[str, Optional[str]]] = []
-        seen: set[str] = set()
-        try:
-            for label, wurl in watchlists:
-                log(f"collecting watchlist [{label or 'no label'}]: {wurl}")
-                ids = await collect_watchlist_ids(
-                    ctx,
-                    wurl,
-                    args.max_pages,
-                    args.delay,
-                    args.capture_ajax,
-                    getattr(args, "debug_dir", None),
-                )
-                new = [i for i in ids if i not in seen]
-                seen.update(new)
-                result.extend((f"https://{urlsplit(wurl).netloc}/itm/{i}", label) for i in new)
-        finally:
-            await ctx.close()
+    result: list[tuple[str, Optional[str]]] = []
+    seen: set[str] = set()
+    async with browser_context(args.profile, args.headful, ctx, browser=getattr(args, "browser", "chrome")) as ctx:
+        for label, wurl in watchlists:
+            log(f"collecting watchlist [{label or 'no label'}]: {wurl}")
+            ids = await collect_watchlist_ids(
+                ctx,
+                wurl,
+                args.max_pages,
+                args.delay,
+                args.capture_ajax,
+                getattr(args, "debug_dir", None),
+            )
+            new = [i for i in ids if i not in seen]
+            seen.update(new)
+            result.extend((f"https://{urlsplit(wurl).netloc}/itm/{i}", label) for i in new)
     return result
+
+
+async def run_watchlists(args, watchlists, *, skip_existing, db_path, failed_urls):
+    """Collect and scrape without discarding the authenticated browser session."""
+    async with browser_context(args.profile, args.headful, browser=getattr(args, "browser", "chrome")) as ctx:
+        targets = await _collect(args, watchlists, ctx=ctx)
+        if getattr(args, "refresh", False):
+            print(f"refresh: re-scraping all {len(targets)} active watchlist listing(s)")
+        records = await run(
+            targets, args.out, args.delay, args.max_images, args.headful,
+            args.retries, args.profile, skip_existing, db_path,
+            ctx=ctx, failed_urls=failed_urls,
+            browser=getattr(args, "browser", "chrome"),
+        ) if targets else []
+    return targets, records
+
+
+def report_failures(failed_urls: list[str], out_dir: Path) -> bool:
+    """Keep failed targets reviewable/retryable and signal a partial run."""
+    path = out_dir / "failed_urls.txt"
+    if not failed_urls:
+        path.unlink(missing_ok=True)
+        return False
+    out_dir.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(failed_urls) + "\n", encoding="utf-8")
+    print(f"incomplete: {len(failed_urls)} listing(s) failed; URLs saved to {path}. "
+          "Rerun to retry; completed listings will be skipped.", file=sys.stderr)
+    return True
 
 
 if __name__ == "__main__":

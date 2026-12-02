@@ -86,7 +86,9 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_DB,
         help="SQLite database (default: ebay/data/ebay.db; use 'none' to disable)",
     )
-    parser.add_argument("--profile", type=Path, default=DEFAULT_PROFILE, help="persistent Chrome profile directory")
+    parser.add_argument("--browser", choices=generic.BROWSERS, default="chrome", help="browser engine (default: chrome)")
+    parser.add_argument("--profile", type=Path,
+                        help="persistent browser profile (default: ebay/browser_profile or ebay/browser_profile_firefox)")
     parser.add_argument("--delay", type=float, default=3.0, help="seconds between pages/listings")
     parser.add_argument("--max-images", type=int, default=None, help="maximum images per listing")
     parser.add_argument("--retries", type=int, default=2, help="attempts per listing")
@@ -99,7 +101,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="re-scrape every ACTIVE watchlist listing (e.g. to backfill auction_end/"
         "listing_end after a scraper update) instead of skipping already-scraped items",
     )
-    parser.add_argument("--login", action="store_true", help="open Chrome and save the eBay login state")
+    parser.add_argument("--login", action="store_true", help="open the selected browser and save the eBay login state")
     parser.add_argument(
         "--copy-profile",
         action="store_true",
@@ -222,7 +224,7 @@ def vision_record_is_missing(item_id: str, vision_root: Path) -> bool:
 
 def _normalise_args(args: argparse.Namespace) -> None:
     args.out = resolve_path(args.out)
-    args.profile = resolve_path(args.profile)
+    args.profile = resolve_path(generic.browser_profile(args.browser, args.profile, DEFAULT_PROFILE))
     args.vision_out = resolve_path(args.vision_out)
     if args.dump_watchlist is not None:
         args.dump_watchlist = resolve_path(args.dump_watchlist)
@@ -239,11 +241,13 @@ def main(argv: list[str] | None = None) -> int:
         watchlists = configured_watchlists(args)
 
         if args.copy_profile:
+            if args.browser != "chrome":
+                raise ValueError("--copy-profile supports Chrome only; use --browser firefox --login for Firefox")
             generic.copy_chrome_profile(generic.CHROME_USER_DATA, args.profile)
             return 0
 
         if args.login:
-            asyncio.run(generic.login(args.profile, _watchlist_site(watchlists)))
+            asyncio.run(generic.login(args.profile, _watchlist_site(watchlists), browser=args.browser))
             return 0
 
         if args.dump_watchlist:
@@ -252,27 +256,16 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         args.debug_dir = EBAY_DIR / "debug"
-        targets = asyncio.run(generic._collect(args, watchlists))
+        db_path = None if str(args.db).lower() == "none" else resolve_path(args.db)
+        failed_urls: list[str] = []
+        targets, records = asyncio.run(generic.run_watchlists(
+            args, watchlists, skip_existing=not (args.force or args.refresh),
+            db_path=db_path, failed_urls=failed_urls,
+        ))
         if not targets:
             print("nothing to scrape: watchlists are empty")
             return 0
 
-        if args.refresh:
-            print(f"refresh: re-scraping all {len(targets)} active watchlist listing(s)")
-        db_path = None if str(args.db).lower() == "none" else resolve_path(args.db)
-        records = asyncio.run(
-            generic.run(
-                targets,
-                args.out,
-                args.delay,
-                args.max_images,
-                args.headful,
-                args.retries,
-                args.profile,
-                skip_existing=not (args.force or args.refresh),
-                db_path=db_path,
-            )
-        )
         args.vision_out.mkdir(parents=True, exist_ok=True)
         records_by_id = {_item_id(record): record for record in records}
         target_ids = {
@@ -291,7 +284,7 @@ def main(argv: list[str] | None = None) -> int:
             )
         else:
             print("nothing new to publish")
-        return 0
+        return 1 if generic.report_failures(failed_urls, args.out) else 0
     except (RuntimeError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2

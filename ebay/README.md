@@ -27,6 +27,39 @@ python -m playwright install chromium
 The venv is required with Homebrew Python because its system interpreter is
 externally managed.
 
+### Browser selection
+
+The eBay requirements pin Playwright 1.65.2, including Firefox 159.
+After updating an existing environment, install the matching browser again:
+
+```bash
+python -m pip install -r ebay/requirements.txt
+python -m playwright install firefox
+```
+
+Chrome remains the default. It now runs with Chromium sandboxing enabled,
+without the old navigator-property overrides or custom automation flags.
+If Chrome's listing pages return 403 while Firefox works manually, try the
+Firefox option:
+
+```bash
+python -m playwright install firefox
+python ebay/mtg_ebay_scraper.py --browser firefox --login
+python ebay/mtg_ebay_scraper.py --browser firefox --headful --retries 3
+```
+
+Sign in once in the Firefox window opened by the login command. It uses
+Playwright's Firefox build and a separate `ebay/browser_profile_firefox/`
+profile; it does not reuse your desktop Firefox installation or login.
+Chrome keeps `ebay/browser_profile/`. Both entry points accept `--browser`
+and an optional `--profile DIR`; a profile cannot be shared between engines.
+`--copy-profile` supports Chrome only. Browser selection does not guarantee
+eBay will accept automated requests; verified watchlist access and listing
+access can differ.
+
+Playwright documents its [Firefox build requirements](https://playwright.dev/python/docs/browsers#firefox)
+and [Chromium sandbox option](https://playwright.dev/python/docs/api/class-browsertype#browser-type-launch-persistent-context).
+
 ### eBay login
 
 eBay requires a logged-in session for watchlists. Either copy your normal
@@ -40,10 +73,19 @@ python ebay/mtg_ebay_scraper.py --copy-profile
 python ebay/mtg_ebay_scraper.py --login
 ```
 
-Both store the session in `ebay/browser_profile/`. Close Chrome windows
+Both Chrome login methods store the session in `ebay/browser_profile/`. Close Chrome windows
 using that profile while scraping — a running Chrome keeps the profile
 locked and the scraper aborts with a clear message. If the eBay session
 expires, the run stops with a "session expired" error; re-run `--login`.
+
+Once your watchlist is visible in the Chrome window opened by `--login`,
+press Enter in the terminal. The scraper opens a verification tab using
+the same session, reports the watchlist HTTP status and URL, then closes
+Chrome to save the profile. Old sign-in tabs do not prevent verification.
+If eBay shows a challenge or returns HTTP 403, complete the check in that
+Chrome window and press Enter again. A blocked verification request is
+reported separately from an expired login. Query parameters are omitted
+from diagnostic URLs.
 
 ## Daily run
 
@@ -53,9 +95,10 @@ python ebay/mtg_ebay_scraper.py
 
 This:
 
-1. Walks every page of the watchlist in `ebay/watchlists.txt` (the starter
-   TCG list: `custom_list_id=WATCH_LIST&filter=listing_status:ACTIVE,
-   category:2536.EBAY-DE`) and collects item ids.
+1. Walks every page of the default TCG watchlist (also stored in
+   `ebay/watchlists.txt`) and collects item ids. It follows eBay's Next
+   control and collects cards throughout scrolling, including cards that
+   disappear from the DOM as later cards render.
 2. Scrapes each listing that does **not** already have a row in the local
    dataset (`ebay/data/`), downloads its photos and stores the record.
 3. Publishes each record to the vision input folder
@@ -64,6 +107,17 @@ This:
 Items already scraped are skipped, so a plain rerun only picks up new
 watchlist entries. Interrupted runs are safe: completed listings stay
 saved and the next run continues.
+
+Collection and listing scraping share one browser session. The browser
+uses the selected browser's native user agent. If Next fails to load new items or
+`--max-pages` cuts off the list, collection exits with an error instead of
+silently treating a partial list as complete.
+
+If listings still fail after retries, successful listings are saved and
+published, failed URLs are written to `ebay/data/failed_urls.txt`, and the
+command exits with status 1. Rerun the usual command to retry those still
+on the watchlist; completed listings are skipped. The report is removed
+after a subsequent run completes without listing failures.
 
 ### Forcing a re-scrape
 
@@ -171,7 +225,8 @@ python ebay/mtg_ebay_scraper.py --watchlist URL --label TCG   # one-off list
 | `--out DIR` | local dataset directory (default `ebay/data`) |
 | `--vision-out DIR` | vision input parent (default `../vision/open`) |
 | `--db PATH` | SQLite database (default `ebay/data/ebay.db`; `none` disables) |
-| `--profile DIR` | persistent Chrome profile (default `ebay/browser_profile`) |
+| `--profile DIR` | persistent profile; defaults to `ebay/browser_profile` for Chrome and `ebay/browser_profile_firefox` for Firefox |
+| `--browser chrome\|firefox` | select the browser for login, collection, listing pages and debugging; Firefox defaults to `ebay/browser_profile_firefox` |
 | `--delay SEC`, `--retries N`, `--max-pages N` | pacing and retries; per-listing retry after failures |
 | `--max-images N` | cap the number of images per listing |
 | `--headful` | show a real browser window (useful when eBay blocks) |
@@ -204,18 +259,50 @@ run `python ebay/ebay_scraper.py --help` for the full list. Without
   `--copy-profile`) and retry.
 - **"session expired or not logged in"** — run `python
   ebay/mtg_ebay_scraper.py --login` again.
-- **eBay bot protection / intermittent 403** — the scraper waits and
-  reloads once automatically and retries per listing; `--headful` and a
-  higher `--delay` usually help when blocks persist.
+- **eBay bot protection / intermittent 403** — the scraper gives the page
+  up to 15 seconds to resolve to a listing before retrying. HTTP 403/429
+  retries wait at least 15 seconds, doubling between attempts. Persistent
+  blocks are reported as failures; try `--headful` to inspect the page and
+  `--browser firefox` when Chrome consistently fails. Use `--login` when
+  the browser actually shows a sign-in or security-check page. A tab closing
+  after a 403 preserves the longer block retry delay.
+- **Chrome warns about an unsupported `--no-sandbox` flag** — current
+  scraper launches enable Chromium sandboxing, removing that default flag.
+  Restart the scraper's Chrome window after updating. This warning alone
+  does not establish the cause of an eBay block.
+- **Firefox says "Your Firefox profile cannot be loaded" on macOS** —
+  older Playwright Firefox builds, including Firefox 153 bundled with
+  Playwright 1.62, can fail when macOS blocks access to Firefox's shared
+  application-data directory. A custom `--profile` does not avoid that
+  lookup. The [upstream report](https://github.com/microsoft/playwright/issues/42768)
+  identifies the fix in Firefox 158, shipped in the Playwright 1.65 line.
+  Install the current eBay requirements and matching Firefox binary using
+  the commands above, then retry `--browser firefox --login`. Existing
+  profiles can be retained. The scraper reports an upgrade instruction
+  before launching affected Playwright versions on macOS.
+- **"Next did not load new items"** — pagination stalled; use `--headful`
+  to inspect the list. `--dump-watchlist FILE` saves the initial page HTML
+  for investigating changes in eBay's layout.
 - **"nothing to scrape: watchlists are empty"** — no item ids found on the
   watchlist pages; verify the login state and try `--headful`.
 
 ## Tests
 
 ```bash
-python -m unittest ebay.test_mtg_ebay_scraper -v
+python -m unittest ebay.test_ebay_scraper ebay.test_mtg_ebay_scraper -v
 ```
 
-(The `publish_record` path test compares resolved temp paths; on macOS a
-`/var` vs `/private/var` symlink difference can surface as a spurious
-failure.)
+Local Chromium fixtures also verify virtualized cards, client-side Next
+navigation and a 403 page resolving to a listing. They use no eBay session:
+
+```bash
+python -m playwright install chromium
+EBAY_BROWSER_TESTS=1 python -m unittest ebay.test_ebay_browser -v
+```
+
+To run the same fixtures in Firefox and verify profile persistence:
+
+```bash
+python -m playwright install firefox
+EBAY_BROWSER_TESTS=1 EBAY_FIREFOX_TESTS=1 python -m unittest ebay.test_ebay_browser -v
+```

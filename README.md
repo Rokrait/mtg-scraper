@@ -164,6 +164,7 @@ python -m playwright install chromium
 python ebay/mtg_ebay_scraper.py --login
 python ebay/mtg_ebay_scraper.py
 python ebay/mtg_ebay_scraper.py --refresh
+python ebay/mtg_ebay_scraper.py --browser firefox --headful --retries 3
 ```
 
 Details: [`docs/ebay.md`](docs/ebay.md) and [`ebay/README.md`](ebay/README.md).
