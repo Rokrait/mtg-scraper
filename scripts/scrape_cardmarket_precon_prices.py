@@ -25,6 +25,7 @@ the prices of products it did not visit.
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import os
 import subprocess
@@ -71,14 +72,63 @@ def _parse_filters(values: list[str]) -> list[tuple[str, str]] | None:
     return filters
 
 
-def _refresh_catalog(args: argparse.Namespace) -> None:
-    """Re-run the existing category scrape before reading the catalog."""
+def catalog_staging_path(catalog: Path) -> Path:
+    """Where a catalog refresh is written before it replaces the live catalog."""
+    catalog = Path(catalog)
+    return catalog.with_name(f".{catalog.stem}.refresh{catalog.suffix}")
+
+
+def _staging_is_resumable(staging: Path) -> bool:
+    """An unfinished earlier refresh continues instead of starting over."""
+    if not staging.exists():
+        return False
+    try:
+        data = json.loads(staging.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    return data.get("complete") is not True
+
+
+def _promote_staging(staging: Path, catalog: Path) -> bool:
+    """Replace the live catalog with a complete refresh; keep it otherwise."""
+    try:
+        data = json.loads(staging.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        _log.error("The refreshed catalog %s could not be read: %s", staging, exc)
+        return False
+    if data.get("complete") is not True:
+        return False
+    staging.replace(catalog)
+    products = sum(len(entry.get("products", [])) for entry in data.get("expansions", []))
+    _log.info(
+        "Precon catalog refreshed: %d products in %d expansions -> %s",
+        products, len(data.get("expansions", [])), catalog)
+    return True
+
+
+def _refresh_catalog(args: argparse.Namespace) -> bool:
+    """Re-scrape the category listing from scratch before reading the catalog.
+
+    The category scraper skips expansions its checkpoint marks as scraped, so a
+    real refresh needs ``--fresh``.  ``--fresh`` empties its output first, so the
+    refresh writes to a staging file next to the catalog and only replaces the
+    live catalog (which ``mtg-db ingest-precon`` also reads) once the refresh is
+    complete.  An interrupted refresh keeps the old catalog and resumes from the
+    staging file on the next ``--refresh-catalog``.  Returns ``True`` when the
+    live catalog was replaced.
+    """
     script = REPO_ROOT / "scripts" / "scrape_cardmarket_precons.py"
+    catalog = Path(args.catalog)
+    staging = catalog_staging_path(catalog)
     command = [
         sys.executable, str(script),
-        "--output", str(args.catalog),
+        "--output", str(staging),
         "--delay", str(args.delay),
     ]
+    if _staging_is_resumable(staging):
+        _log.info("Resuming the unfinished catalog refresh in %s", staging)
+    else:
+        command.append("--fresh")
     for flag in ("--browser", "--headless", "--launch-chrome"):
         if getattr(args, flag[2:].replace("-", "_"), False):
             command.append(flag)
@@ -98,6 +148,7 @@ def _refresh_catalog(args: argparse.Namespace) -> None:
         str(REPO_ROOT), environment.get("PYTHONPATH"))))
     _log.info("Refreshing the precon catalog first: %s", " ".join(command))
     subprocess.run(command, cwd=REPO_ROOT, env=environment, check=True)
+    return _promote_staging(staging, catalog)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -196,11 +247,17 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.refresh_catalog:
         try:
-            _refresh_catalog(args)
+            refreshed = _refresh_catalog(args)
         except subprocess.CalledProcessError as exc:
             _log.error(
-                "The precon catalog refresh failed (exit %s); fix it first or run "
-                "scrape_cardmarket_precons.py separately", exc.returncode)
+                "The precon catalog refresh failed (exit %s); the previous catalog is "
+                "kept. Run --refresh-catalog again to resume it.", exc.returncode)
+            return 1
+        if not refreshed:
+            _log.error(
+                "The precon catalog refresh did not finish (see the log above, e.g. a "
+                "challenge or login stop); the previous catalog %s is kept. Run "
+                "--refresh-catalog again to resume the refresh.", args.catalog)
             return 1
 
     targets = _targets(args)

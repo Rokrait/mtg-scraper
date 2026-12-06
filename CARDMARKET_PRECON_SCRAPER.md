@@ -14,6 +14,106 @@ It does not scrape Arena-only products. The Cardmarket filter used is:
 - availability: available products only (`onlyAvailable=on`)
 - order: release date, oldest first (`sortBy=date_asc`)
 
+## Runbook: refresh precon sealed prices and load them into the app
+
+This is the complete, repeatable procedure. Everything else in this file is
+reference detail.
+
+**What it does:** re-reads Cardmarket's *Preconstructed Decks* category (which
+products exist), then opens every product page with the Shopping Wizard's buyer
+filters (seller countries, seller type, reputation, English; shipping not
+included) and records the cheapest offer, the median of the 3 cheapest, the
+offer count, Price Trend, 30-days average and the unfiltered "From". mtg-db
+then writes the prices into `data/precon/<format>/precon.db`, and the precon
+pages in mtg-builder show them with source, offer count and date.
+
+**Time:** about 8 s per product; ~820 products take roughly 2 hours. Run it on
+the Mac (Cardmarket needs the real Chrome); keep the Chrome window open.
+
+### One-time setup
+
+1. Python environment (once): see [First-time setup](#first-time-setup).
+2. **Scraper Chrome profile with your Cardmarket login.** The scraper cannot
+   drive your everyday Chrome (since Chrome 136, remote control of the default
+   profile is refused), so it uses its own profile
+   `var/cardmarket-chrome-profile`. Give it your login once, either way:
+   * **copy your normal Chrome profile** (cookies, saved passwords, history):
+     find the profile in your normal Chrome under `chrome://version` →
+     *Profile Path* (`…/Default` or `…/Profile 1`), **quit Chrome completely
+     (Cmd+Q)**, then run (this only copies, then exits):
+     ```bash
+     cd ~/personal/mtg/mtg-scraper && source .venv/bin/activate
+     PYTHONPATH=. python scripts/scrape_cardmarket_precon_prices.py --copy-chrome-profile --chrome-profile-name "Default"
+     ```
+     (`--reset-chrome-profile` deletes the scraper profile first if you want a
+     clean copy.)
+   * **or log in once by hand** in the Chrome window the first scrape opens
+     ("No saved credentials were pre-filled … Log in in the open browser").
+     The scraper profile keeps the session and the saved password; later runs
+     log in automatically.
+
+### Every refresh (3 steps)
+
+```bash
+# 1) scrape: re-read the catalog from scratch, then price every product
+cd ~/personal/mtg/mtg-scraper && source .venv/bin/activate
+PYTHONPATH=. python scripts/scrape_cardmarket_precon_prices.py --launch-chrome --refresh-catalog
+
+# 2) load into mtg-db (stop the backend so nobody reads precon.db while it is rewritten)
+cd ~/personal/mtg/mtg-builder && docker compose stop backend
+cd ~/personal/mtg/mtg-db && .venv/bin/python -m mtg_artdb ingest-precon
+cd ~/personal/mtg/mtg-builder && docker compose start backend
+
+# 3) check: http://localhost:4300/precons shows the new prices with their date
+```
+
+`--refresh-catalog` re-scrapes the category with `--fresh` into a staging file
+(`var/output/.cardmarket_preconstructed_decks.refresh.json`) and only replaces
+`var/output/cardmarket_preconstructed_decks.json` when that refresh is
+complete, so an interrupted refresh never leaves a half-empty catalog (which
+`ingest-precon` also reads). If it does not finish, the run stops with an error
+and the old catalog stays; running the same command again **resumes** the
+refresh from the staging file.
+
+### Variants
+
+```bash
+# continue an interrupted price run (skip products priced in the last day)
+PYTHONPATH=. python scripts/scrape_cardmarket_precon_prices.py --launch-chrome --max-age-days 1
+
+# after a catalog refresh, price only products that are new or older than a day
+PYTHONPATH=. python scripts/scrape_cardmarket_precon_prices.py --launch-chrome --refresh-catalog --max-age-days 1
+
+# only some products (keeps every other price)
+PYTHONPATH=. python scripts/scrape_cardmarket_precon_prices.py --launch-chrome --match "Counter Blitz"
+```
+
+The default `--max-age-days 0` re-prices every product. Always finish with
+step 2 (`ingest-precon` + backend restart), otherwise the app keeps the old
+prices.
+
+### What you see and what to do
+
+| Message / situation | Meaning | Action |
+| --- | --- | --- |
+| Chrome opens without your bookmarks | It is the scraper profile, not your everyday Chrome (Chrome 136 rule) | Expected; copy your profile once (setup) if you want your history/login in it |
+| `Cardmarket asked for a login; … using the saved browser login` / `Submitting the Cardmarket login form with the saved credentials` | Auto-login with the password Chrome saved in the scraper profile | Nothing |
+| `No saved credentials were pre-filled … Log in in the open browser; waiting up to 180s` | The scraper profile has no saved password yet | Log in by hand in that window; later runs log in automatically |
+| Cloudflare check in the window | Bot check | Solve it in the window (bounded by `--challenge-wait`) |
+| `No offers with the buyer filters: …` | Nobody sells that precon under your filters | Normal; the precon page shows "no offers with your filters" |
+| `The copy refuses to run while Chrome is using the source` | Your Chrome still holds the profile | Quit Chrome (Cmd+Q) and repeat the copy |
+| `The precon catalog refresh did not finish … the previous catalog is kept` | Refresh stopped (challenge, login, Ctrl+C) | Run the same command again; it resumes |
+
+### Files
+
+| File | Content |
+| --- | --- |
+| `var/output/cardmarket_preconstructed_decks.json` | catalog: every available precon product and its URL (category "From" price) |
+| `var/output/.cardmarket_preconstructed_decks.refresh.json` | unfinished catalog refresh (staging; resumed on the next `--refresh-catalog`) |
+| `var/output/cardmarket_precon_prices.json` | filtered prices per product (resumable) |
+| `mtg-db/data/precon/<format>/precon.db` | what the app reads, written by `ingest-precon` (`price_eur`, `price_source`, dates, offer counts) |
+| `var/cardmarket-chrome-profile/` | the scraper's Chrome profile with your Cardmarket session |
+
 ## Where to run it
 
 Run every command from the scraper repository root:
@@ -92,11 +192,11 @@ first):
 cd ~/personal/mtg/mtg-scraper
 source .venv/bin/activate
 
-# first run only: copy the Default profile, then scrape
+# once: copy the Default profile (only copies, then exits)
 PYTHONPATH=. python scripts/scrape_cardmarket_precon_prices.py \
-  --launch-chrome --copy-chrome-profile --refresh-catalog
+  --copy-chrome-profile --chrome-profile-name "Default"
 
-# later runs reuse the copied profile; no --copy-chrome-profile
+# every run reuses the copied profile
 PYTHONPATH=. python scripts/scrape_cardmarket_precon_prices.py \
   --launch-chrome --refresh-catalog
 ```
@@ -322,7 +422,7 @@ Useful options:
 
 ```text
 --catalog PATH            product URLs from this category JSON (default var/output/cardmarket_preconstructed_decks.json)
---refresh-catalog         re-run scrape_cardmarket_precons.py first
+--refresh-catalog         re-scrape the category from scratch first (staging file; replaces the catalog only when complete; resumes if interrupted)
 --products PATH           a file with one product URL per line (a subset)
 --match TEXT              only products whose URL, name or expansion contains TEXT
 --max-age-days N          skip products priced less than N days ago (0 re-reads all)
@@ -382,25 +482,8 @@ list.
 
 ### Refresh sequence
 
-First run (quit Chrome so its profile can be copied):
-
-```bash
-cd ~/personal/mtg/mtg-scraper && source .venv/bin/activate
-PYTHONPATH=. python scripts/scrape_cardmarket_precon_prices.py --launch-chrome --copy-chrome-profile --refresh-catalog
-cd ~/personal/mtg/mtg-builder && docker compose stop backend
-cd ~/personal/mtg/mtg-db && .venv/bin/python -m mtg_artdb ingest-precon
-cd ~/personal/mtg/mtg-builder && docker compose start backend
-```
-
-Later runs reuse the copied profile:
-
-```bash
-cd ~/personal/mtg/mtg-scraper && source .venv/bin/activate
-PYTHONPATH=. python scripts/scrape_cardmarket_precon_prices.py --launch-chrome --refresh-catalog
-cd ~/personal/mtg/mtg-builder && docker compose stop backend
-cd ~/personal/mtg/mtg-db && .venv/bin/python -m mtg_artdb ingest-precon
-cd ~/personal/mtg/mtg-builder && docker compose start backend
-```
+See [Runbook: refresh precon sealed prices and load them into the app](#runbook-refresh-precon-sealed-prices-and-load-them-into-the-app)
+at the top of this file (one-time setup, the 3 steps, variants, messages).
 
 ## Update the HTML catalog after scraping
 

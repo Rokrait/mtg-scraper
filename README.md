@@ -119,15 +119,19 @@ credentials it waits for a manual login. Details:
 [`CARDMARKET_PRECON_SCRAPER.md`](CARDMARKET_PRECON_SCRAPER.md#cardmarket-login-and-the-chrome-profile).
 
 ```bash
-# first run only, after quitting Chrome
+# once, after quitting Chrome: copy your profile (only copies, then exits)
 PYTHONPATH=. .venv/bin/python scripts/scrape_cardmarket_precons.py \
-  --launch-chrome --copy-chrome-profile \
-  --output var/output/cardmarket_preconstructed_decks.json
+  --copy-chrome-profile --chrome-profile-name "Default"
 
-# later runs
+# every run
 PYTHONPATH=. .venv/bin/python scripts/scrape_cardmarket_precons.py \
   --launch-chrome --output var/output/cardmarket_preconstructed_decks.json
 ```
+
+**Refreshing precon prices for the app:** follow the
+[runbook](CARDMARKET_PRECON_SCRAPER.md#runbook-refresh-precon-sealed-prices-and-load-them-into-the-app)
+(one-time setup, `scrape_cardmarket_precon_prices.py --launch-chrome --refresh-catalog`,
+then `mtg-db ingest-precon` with the backend stopped).
 
 ### Precon prices with the Shopping Wizard's buyer filters
 
