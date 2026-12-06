@@ -1,5 +1,8 @@
 # Cardmarket preconstructed-deck scraper
 
+For a step-by-step Mac guide with profile copy, login and troubleshooting, see
+[`docs/precon-scraping.md`](docs/precon-scraping.md).
+
 This scraper collects currently available physical products from Cardmarket's
 Magic **Preconstructed Decks** category. It discovers the expansion IDs from
 Cardmarket, visits each expansion page, follows pagination, and records each

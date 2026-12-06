@@ -100,6 +100,9 @@ read without the condition filter (sealed products have none).
 
 ## Cardmarket preconstructed decks
 
+Step-by-step Mac guide (profile copy, login, troubleshooting):
+[`docs/precon-scraping.md`](docs/precon-scraping.md).
+
 ```bash
 PYTHONPATH=. .venv/bin/python scripts/scrape_cardmarket_precons.py \
   --catalog-html "../mtg-db/data/precon-source/cardmarket/page1/Preconstructed Decks _ Cardmarket.html" \
