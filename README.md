@@ -107,8 +107,24 @@ PYTHONPATH=. .venv/bin/python scripts/scrape_cardmarket_precons.py \
 ```
 
 `--discover-only` lists expansions; `--launch-chrome` or `--chrome-cdp-url`
-drive the logged-in browser. Details:
-[`docs/cardmarket.md`](docs/cardmarket.md).
+drive the logged-in browser. All Cardmarket scrapers share the persistent
+profile `var/cardmarket-chrome-profile`. The first run should copy your normal
+Chrome profile into it (quit Chrome first); later runs reuse it. If Cardmarket
+answers "Please login and retry", the shared fetcher opens the start page,
+submits the credentials Chrome pre-filled and retries the page; with no saved
+credentials it waits for a manual login. Details:
+[`CARDMARKET_PRECON_SCRAPER.md`](CARDMARKET_PRECON_SCRAPER.md#cardmarket-login-and-the-chrome-profile).
+
+```bash
+# first run only, after quitting Chrome
+PYTHONPATH=. .venv/bin/python scripts/scrape_cardmarket_precons.py \
+  --launch-chrome --copy-chrome-profile \
+  --output var/output/cardmarket_preconstructed_decks.json
+
+# later runs
+PYTHONPATH=. .venv/bin/python scripts/scrape_cardmarket_precons.py \
+  --launch-chrome --output var/output/cardmarket_preconstructed_decks.json
+```
 
 ### Precon prices with the Shopping Wizard's buyer filters
 
@@ -119,6 +135,11 @@ sealed products have no condition) and adds the page's Price Trend, 30-days
 average and unfiltered "From". It is resumable and writes atomically:
 
 ```bash
+# first run only, after quitting Chrome: copy your normal Chrome profile
+PYTHONPATH=. .venv/bin/python scripts/scrape_cardmarket_precon_prices.py \
+  --launch-chrome --copy-chrome-profile --refresh-catalog
+
+# later runs reuse the profile
 PYTHONPATH=. .venv/bin/python scripts/scrape_cardmarket_precon_prices.py \
   --launch-chrome --refresh-catalog          # or: just precon-prices --launch-chrome
 

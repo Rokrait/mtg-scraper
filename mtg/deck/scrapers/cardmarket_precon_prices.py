@@ -23,7 +23,7 @@ from typing import Iterable, Sequence
 
 from bs4 import BeautifulSoup
 
-from .cardmarket_base import clean_text, parse_price
+from .cardmarket_base import CardmarketLoginError, clean_text, parse_price
 from .cardmarket_shopping import (
     CardmarketShoppingScraper,
     Product,
@@ -41,6 +41,7 @@ STATUS_OK = "ok"
 STATUS_NO_OFFERS = "no-offers-with-filters"
 STATUS_CHALLENGE = "challenge"
 STATUS_ERROR = "error"
+MAX_BLOCKED_FAILURES = 2
 _CHALLENGE_TERMS = (
     "access denied", "checking your browser", "captcha", "unusual traffic",
     "verify you are human", "just a moment",
@@ -238,7 +239,7 @@ def price_record(
 
 def _is_challenge_error(error: BaseException) -> bool:
     message = str(error).casefold()
-    return any(term in message for term in _CHALLENGE_TERMS + ("bot-protection",))
+    return any(term in message for term in _CHALLENGE_TERMS + ("bot-protection", "challenge"))
 
 
 def _is_recent(record: dict, max_age_days: float, now: datetime) -> bool:
@@ -320,6 +321,7 @@ def scrape_prices(
     now = now or datetime.now(timezone.utc)
     failures = 0
     interrupted = False
+    blocked = 0
 
     try:
         for index, target in enumerate(targets, start=1):
@@ -329,6 +331,7 @@ def scrape_prices(
                     "Skipping %s: priced %s [%d/%d]",
                     target.name or target.url, old.get("scraped_at"), index, len(targets))
                 continue
+            stop = False
             try:
                 product, offers, soup = scraper.scrape_product_page(target.url)
                 if is_challenge_page(soup):
@@ -351,6 +354,17 @@ def scrape_prices(
             except KeyboardInterrupt:
                 interrupted = True
                 raise
+            except CardmarketLoginError as exc:
+                # Never hammer the next product after a failed login: keep the
+                # checkpoint (including this error) and stop the run.
+                failures += 1
+                stop = True
+                record = price_record(
+                    target, filters=run_filters, scraped_at=now,
+                    status=STATUS_ERROR, message=str(exc))
+                _log.error(
+                    "Cardmarket login failed at %s; stopping the run and keeping the "
+                    "checkpoint: %s", target.name or target.url, exc)
             except Exception as exc:  # noqa: BLE001 - one bad product must not stop the run
                 failures += 1
                 status = STATUS_CHALLENGE if _is_challenge_error(exc) else STATUS_ERROR
@@ -359,9 +373,18 @@ def scrape_prices(
                     status=status, message=str(exc))
                 _log.warning(
                     "%s for %s: %s", status, target.name or target.url, exc)
+                if status == STATUS_CHALLENGE:
+                    blocked += 1
+                    if blocked >= MAX_BLOCKED_FAILURES:
+                        stop = True
+                        _log.error(
+                            "Stopping after %d unresolved Cardmarket challenge(s); the "
+                            "checkpoint keeps every finished product", blocked)
             products[target.url] = record
             write_price_checkpoint(
                 output, _checkpoint(products, run_filters, now, complete=False))
+            if stop:
+                break
     finally:
         complete = bool(
             full_run and not interrupted and failures == 0 and targets
@@ -377,6 +400,7 @@ def scrape_prices(
 __all__ = [
     "CardmarketChallengeError",
     "CardmarketPreconPriceScraper",
+    "MAX_BLOCKED_FAILURES",
     "PriceTarget",
     "SCHEMA_VERSION",
     "SOURCE_URL",

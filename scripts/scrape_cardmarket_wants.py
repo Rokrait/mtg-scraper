@@ -83,7 +83,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--max-pages", type=int, default=0,
         help="read only the first N pages; 0 means all (default: %(default)s)")
     parser.add_argument(
-        "--delay", type=float, default=1.0,
+        "--delay", type=float, default=2.0,
         help="minimum seconds between Cardmarket requests (default: %(default)s)")
     parser.add_argument(
         "--dump-html", type=Path,
@@ -118,6 +118,10 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--chrome-source-profile",
         help="override your normal Chrome user-data directory used by --copy-chrome-profile")
+    parser.add_argument(
+        "--chrome-profile-name", default="Default",
+        help="profile inside --chrome-source-profile to copy (default: %(default)s; "
+             "for example Profile 1)")
     parser.add_argument(
         "--browser-wait", type=float, default=5.0,
         help="seconds to wait after each navigation before reading (default: %(default)s)")
@@ -176,7 +180,8 @@ def main(argv: list[str] | None = None) -> int:
         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
     if args.copy_chrome_profile:
-        copy_chrome_profile(args.chrome_source_profile, args.chrome_user_data_dir)
+        copy_chrome_profile(
+            args.chrome_source_profile, args.chrome_user_data_dir, args.chrome_profile_name)
         return 0
     if args.reset_chrome_profile:
         reset_chrome_profile(args.chrome_user_data_dir)

@@ -26,6 +26,8 @@ from bs4 import BeautifulSoup
 
 from mtg.deck.scrapers.cardmarket_base import (
     DEFAULT_CHROME_PROFILE,
+    CardmarketChallengeError,
+    CardmarketLoginError,
     copy_chrome_profile,
     reset_chrome_profile,
 )
@@ -153,7 +155,14 @@ def _scrape_with_checkpoint(
                 expansion.name, expansion.id, len(entry.get("products", [])), index + 1, total)
             continue
 
-        result = scraper.scrape_expansion(expansion, max_pages=max_pages)
+        try:
+            result = scraper.scrape_expansion(expansion, max_pages=max_pages)
+        except (CardmarketLoginError, CardmarketChallengeError) as exc:
+            _log.error(
+                "Stopping at %s (%s): %s. The checkpoint keeps every finished expansion.",
+                expansion.name, expansion.id, exc)
+            data["error"] = str(exc)
+            break
         result["scraped"] = not bool(max_pages)
         result["scraped_at"] = datetime.now(timezone.utc).isoformat()
         data["expansions"][index] = result
@@ -162,6 +171,8 @@ def _scrape_with_checkpoint(
             "Scraped %d available decks from %s (%s) [%d/%d]; checkpoint saved",
             len(result["products"]), expansion.name, expansion.id, index + 1, total)
 
+    if data.get("error"):
+        _write_checkpoint(output, data)
     return data
 
 
@@ -176,7 +187,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--fresh", action="store_true",
         help="ignore an existing output checkpoint and start every expansion again")
     parser.add_argument(
-        "--delay", type=float, default=1.0,
+        "--delay", type=float, default=2.0,
         help="minimum seconds between Cardmarket requests (default: %(default)s)")
     parser.add_argument(
         "--per-site", type=int, default=30,
@@ -230,6 +241,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--chrome-source-profile",
         help="override your normal Chrome user-data directory used by --copy-chrome-profile")
     parser.add_argument(
+        "--chrome-profile-name", default="Default",
+        help="profile inside --chrome-source-profile to copy (default: %(default)s; "
+             "for example Profile 1)")
+    parser.add_argument(
         "--browser-wait", type=float, default=5.0,
         help="seconds to wait after each browser navigation before scraping (default: %(default)s)")
     parser.add_argument(
@@ -247,7 +262,8 @@ def main() -> int:
         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
     if args.copy_chrome_profile:
-        copy_chrome_profile(args.chrome_source_profile, args.chrome_user_data_dir)
+        copy_chrome_profile(
+            args.chrome_source_profile, args.chrome_user_data_dir, args.chrome_profile_name)
         return 0
     if args.reset_chrome_profile:
         reset_chrome_profile(args.chrome_user_data_dir)
@@ -277,6 +293,10 @@ def main() -> int:
         else:
             soup = scraper.fetch(args.catalog_url)
             expansions = scraper.discover_expansions(soup)
+    except (CardmarketLoginError, CardmarketChallengeError) as exc:
+        scraper.close()
+        _log.error("Stopping before the checkpoint was created: %s", exc)
+        return 1
     except BaseException:
         # The browser may have been launched while fetching the catalog. Make
         # sure a failed startup or challenge does not leave it behind.
@@ -301,7 +321,7 @@ def main() -> int:
         _log.info(
             "Wrote checkpoint with %d products in %d expansions to %s",
             product_count, len(data["expansions"]), args.output)
-        return 0
+        return 1 if data.get("error") else 0
     finally:
         scraper.close()
 

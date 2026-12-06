@@ -9,11 +9,11 @@ links each one to ``https://www.cardmarket.com/en/Magic/Wants/<id>``.  An
 individual list page holds a ``#WantsListTable`` section whose amount cell
 carries ``data-amount`` and whose name cell links to the card.
 
-The pages need a login.  The scraper reuses the same challenge-capable Chrome
-session as the other Cardmarket scrapers and logs in by itself: Chrome's password
-manager has already filled the saved username/password into the login form, so
-the scraper just submits it.  If the fields are not pre-filled (no saved
-credentials) it falls back to leaving the window open for a manual login.
+The pages need a login.  The scraper reuses the shared Cardmarket fetch/login
+handling: Chrome's password manager has already filled the saved
+username/password into the login form, so the fetcher just submits it and
+retries the page.  If the fields are not pre-filled (no saved credentials) it
+leaves the window open for a manual login.
 
 The report carries, per list, a decklist (``<qty> <name>`` per line, sorted by
 name) plus the tab-separated wants form; both feed
@@ -24,7 +24,6 @@ from __future__ import annotations
 
 import logging
 import re
-import time
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -47,12 +46,6 @@ WANTS_URL = "https://www.cardmarket.com/en/Magic/Wants"
 PAGE_RE = re.compile(r"\bPage\s+(\d+)\s+of\s+(\d+)\b", re.IGNORECASE)
 WANTS_TABLE_SELECTOR = "#WantsListTable"
 LIST_HREF_RE = re.compile(r"/Magic/Wants/(\d+)(?:[/?#]|$)")
-_LOGIN_FORM_SELECTOR = "form[action*='User_Login']"
-_USERNAME_SELECTOR = "input[name='username']"
-_PASSWORD_SELECTOR = "input[name='userPassword'], input[type='password']"
-_LOGIN_SELECTOR = (
-    "input[name='loginUsername'], input[name='username'], form[action*='Login'], #loginForm"
-)
 
 
 @dataclass(frozen=True)
@@ -190,10 +183,6 @@ def decklist_text(entries: list[WantedEntry]) -> str:
         for entry in sorted(entries, key=lambda entry: entry.name.casefold()))
 
 
-def _looks_logged_out(soup: BeautifulSoup) -> bool:
-    return soup.select_one(_LOGIN_SELECTOR) is not None
-
-
 class CardmarketWantsScraper(CardmarketFetcher):
     """Read the signed-in user's Cardmarket wants lists."""
 
@@ -268,60 +257,9 @@ class CardmarketWantsScraper(CardmarketFetcher):
         slug = re.sub(r"[^a-zA-Z0-9]+", "_", url)[-120:].strip("_")
         (self.dump_dir / f"{slug}.html").write_text(soup.prettify(), encoding="utf-8")
 
-    def _auto_login(self) -> bool:
-        """Submit the login form using the credentials Chrome already saved.
-
-        Chrome's password manager pre-fills the saved username/password into the
-        form, so the scraper only has to submit it.  Returns ``True`` when it
-        triggered the submit, ``False`` when the fields are empty (no saved
-        credentials) so the caller should wait for a manual login.
-        """
-        if not self.use_browser or self._browser_page is None:
-            return False
-        page = self._browser_page
-        username = page.query_selector(_USERNAME_SELECTOR)
-        password = page.query_selector(_PASSWORD_SELECTOR)
-        if username is None or password is None:
-            return False
-        if not username.input_value() or not password.input_value():
-            return False
-        _log.info("Submitting the Cardmarket login form with the saved credentials")
-        form = page.query_selector(_LOGIN_FORM_SELECTOR)
-        try:
-            password.click()
-            page.keyboard.press("Enter")
-        except Exception:  # noqa: BLE001 - fall back to a direct submit
-            if form is not None:
-                page.evaluate("(form) => form.submit()", form)
-        return True
-
-    def _login_and_wait(self) -> BeautifulSoup:
-        if self._browser_page is None or not self.use_browser:
-            raise RuntimeError(
-                "Cardmarket wants need a logged-in session. Run with --launch-chrome on a "
-                "profile that is logged in (see --copy-chrome-profile), then retry.")
-        if not self._auto_login():
-            wait = "indefinitely" if self.challenge_wait == 0 else f"up to {self.challenge_wait:.0f}s"
-            _log.warning(
-                "Cardmarket wants page shows a login form and no saved credentials were "
-                "pre-filled. Log in in the open browser; waiting %s.", wait)
-        else:
-            _log.info("Waiting for the Cardmarket login to complete")
-        deadline = None if self.challenge_wait == 0 else time.monotonic() + self.challenge_wait
-        while deadline is None or time.monotonic() < deadline:
-            self._browser_page.wait_for_timeout(1_000)
-            soup = BeautifulSoup(self._browser_content(), "lxml")
-            if not _looks_logged_out(soup):
-                _log.info("Logged in to Cardmarket")
-                return soup
-        raise RuntimeError(
-            "Timed out waiting for the Cardmarket login. Log in in the open browser, or copy "
-            "a logged-in Chrome profile with --copy-chrome-profile.")
-
     def _fetch_page(self, url: str) -> BeautifulSoup:
+        """Fetch a wants page; the base fetcher handles a required login."""
         soup = self.fetch(url)
-        if _looks_logged_out(soup):
-            soup = self._login_and_wait()
         self._dump(url, soup)
         return soup
 

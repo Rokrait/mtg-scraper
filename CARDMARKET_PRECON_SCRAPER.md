@@ -77,6 +77,54 @@ profile `var/cardmarket-chrome-profile`. When the scrape finishes, the script
 closes only the Chrome process that it launched. It does not close a separate
 Chrome session that was already running.
 
+## Cardmarket login and the Chrome profile
+
+Cardmarket needs a logged-in session. The scrapers use one persistent
+scraper profile, `var/cardmarket-chrome-profile`, shared by the precon category
+scrape, the precon price scrape, the Shopping Wizard/offers scrape and wants.
+Copy your normal Chrome profile into it **once** (quit Chrome completely
+first):
+
+```bash
+cd ~/personal/mtg/mtg-scraper
+source .venv/bin/activate
+
+# first run only: copy the Default profile, then scrape
+PYTHONPATH=. python scripts/scrape_cardmarket_precon_prices.py \
+  --launch-chrome --copy-chrome-profile --refresh-catalog
+
+# later runs reuse the copied profile; no --copy-chrome-profile
+PYTHONPATH=. python scripts/scrape_cardmarket_precon_prices.py \
+  --launch-chrome --refresh-catalog
+```
+
+The same `--copy-chrome-profile` / `--chrome-source-profile` /
+`--chrome-profile-name Default` options exist on
+`scrape_cardmarket_precons.py` (and the other Cardmarket scripts). Use
+`--chrome-profile-name "Profile 1"` if your Cardmarket login lives in another
+Chrome profile. The copy refuses to run while Chrome is using the source and
+tells you to quit Chrome or pass another `--chrome-source-profile`.
+
+When Cardmarket answers a page with **"Please login and retry"** (or shows the
+ordinary logged-out form), the shared fetcher:
+
+1. opens `https://www.cardmarket.com/en/`,
+2. opens the header **Login** form if it is not already visible,
+3. submits the username/password that **Chrome's password manager pre-filled**
+   (the values are never read, stored or logged by the scraper), and
+4. waits for the account marker, then retries the original URL once.
+
+If no credentials are pre-filled, the browser stays open for a manual login,
+bounded by `--challenge-wait` (`0` waits indefinitely). A login or unresolved
+challenge stops the run with a clear message; the checkpoint keeps every
+finished expansion/product. Requests keep the 2-second `--delay` plus a small
+random jitter.
+
+Do not try to attach to your normal running Chrome: since Chrome 136,
+`--remote-debugging-port` is refused for the default user-data directory. Use
+`--chrome-cdp-url` only for a Chrome you started yourself with both
+`--remote-debugging-port=9222 --user-data-dir=var/cardmarket-chrome-profile`.
+
 ## Cloudflare verification
 
 The automatic mode opens a visible Chrome window. If Cardmarket presents a
@@ -186,7 +234,17 @@ The expected available products are:
 ## Use an already-running debug-enabled Chrome
 
 Normally, `--launch-chrome` is simpler. If Chrome was already started with
-remote debugging, attach to it instead:
+remote debugging **and the scraper profile**, attach to it instead. Chrome 136+
+refuses `--remote-debugging-port` for the default user-data directory, so
+start it with both flags, for example:
+
+```bash
+"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
+  --remote-debugging-port=9222 \
+  --user-data-dir="$PWD/var/cardmarket-chrome-profile"
+```
+
+Then attach:
 
 ```bash
 PYTHONPATH=. .venv/bin/python scripts/scrape_cardmarket_precons.py \
@@ -206,6 +264,10 @@ The CDP URL must be plain text. Do not include Markdown brackets such as
 ```text
 --launch-chrome                 launch installed Chrome and close it afterward
 --chrome-user-data-dir PATH     persistent profile for automatic Chrome mode
+--copy-chrome-profile           copy the selected profile into the scraper profile and exit
+--chrome-source-profile PATH    Chrome user-data directory to copy (default: the platform one)
+--chrome-profile-name NAME      profile inside that directory (default: Default, e.g. Profile 1)
+--reset-chrome-profile          delete the scraper profile and exit
 --chrome-executable PATH        override the detected Chrome executable
 --browser-wait SECONDS          post-navigation render wait
 --challenge-wait SECONDS        manual Cloudflare wait limit
@@ -316,6 +378,18 @@ challenge or error, so an incomplete run never masquerades as a fresh price
 list.
 
 ### Refresh sequence
+
+First run (quit Chrome so its profile can be copied):
+
+```bash
+cd ~/personal/mtg/mtg-scraper && source .venv/bin/activate
+PYTHONPATH=. python scripts/scrape_cardmarket_precon_prices.py --launch-chrome --copy-chrome-profile --refresh-catalog
+cd ~/personal/mtg/mtg-builder && docker compose stop backend
+cd ~/personal/mtg/mtg-db && .venv/bin/python -m mtg_artdb ingest-precon
+cd ~/personal/mtg/mtg-builder && docker compose start backend
+```
+
+Later runs reuse the copied profile:
 
 ```bash
 cd ~/personal/mtg/mtg-scraper && source .venv/bin/activate

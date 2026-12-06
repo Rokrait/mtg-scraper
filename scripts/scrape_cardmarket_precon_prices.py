@@ -146,6 +146,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--copy-chrome-profile", action="store_true")
     parser.add_argument("--reset-chrome-profile", action="store_true")
     parser.add_argument("--chrome-source-profile")
+    parser.add_argument(
+        "--chrome-profile-name", default="Default",
+        help="profile inside --chrome-source-profile to copy (default: %(default)s; "
+             "for example Profile 1)")
     parser.add_argument("--browser-wait", type=float, default=5.0)
     parser.add_argument("--challenge-wait", type=float, default=180.0)
     parser.add_argument("--verbose", action="store_true")
@@ -183,14 +187,21 @@ def main(argv: list[str] | None = None) -> int:
         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
     if args.copy_chrome_profile:
-        copy_chrome_profile(args.chrome_source_profile, args.chrome_user_data_dir)
+        copy_chrome_profile(
+            args.chrome_source_profile, args.chrome_user_data_dir, args.chrome_profile_name)
         return 0
     if args.reset_chrome_profile:
         reset_chrome_profile(args.chrome_user_data_dir)
         return 0
 
     if args.refresh_catalog:
-        _refresh_catalog(args)
+        try:
+            _refresh_catalog(args)
+        except subprocess.CalledProcessError as exc:
+            _log.error(
+                "The precon catalog refresh failed (exit %s); fix it first or run "
+                "scrape_cardmarket_precons.py separately", exc.returncode)
+            return 1
 
     targets = _targets(args)
     filters = _parse_filters(args.filters)

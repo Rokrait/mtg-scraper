@@ -578,16 +578,8 @@ class CardmarketShoppingScraper(CardmarketFetcher):
         return products
 
     def _throttle(self) -> None:
-        """Wait so at least ``self.delay`` seconds pass between server hits.
-
-        Used for the "Show more results" clicks as well as page fetches so the
-        scrape stays slow enough to avoid the Cloudflare bot challenge.
-        """
-        if self._last_request_at is None:
-            return
-        elapsed = time.monotonic() - self._last_request_at
-        if elapsed < self.delay:
-            time.sleep(self.delay - elapsed)
+        """Wait out the request delay (with jitter) between "Show more" clicks."""
+        self._pace()
 
     def _click_show_more(self) -> int:
         """Click **Show more results** until every offer row is rendered."""
