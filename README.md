@@ -110,6 +110,29 @@ PYTHONPATH=. .venv/bin/python scripts/scrape_cardmarket_precons.py \
 drive the logged-in browser. Details:
 [`docs/cardmarket.md`](docs/cardmarket.md).
 
+### Precon prices with the Shopping Wizard's buyer filters
+
+The category scrape above stores only each product's unfiltered "From" price.
+`scrape_cardmarket_precon_prices.py` opens every product page with exactly the
+Shopping Wizard's buyer filters (seller country/type/reputation, language;
+sealed products have no condition) and adds the page's Price Trend, 30-days
+average and unfiltered "From". It is resumable and writes atomically:
+
+```bash
+PYTHONPATH=. .venv/bin/python scripts/scrape_cardmarket_precon_prices.py \
+  --launch-chrome --refresh-catalog          # or: just precon-prices --launch-chrome
+
+# a subset, e.g. after checking a few suspicious pages
+PYTHONPATH=. .venv/bin/python scripts/scrape_cardmarket_precon_prices.py \
+  --launch-chrome --match "Enduring Enchantments"
+```
+
+`var/output/cardmarket_precon_prices.json` is consumed by
+`mtg-db ingest-precon --prices ...`; prices exclude shipping. A subset run keeps
+the previous prices of products it did not visit, and `complete` is only true
+after a full run with no challenges/errors. Full details:
+[`CARDMARKET_PRECON_SCRAPER.md`](CARDMARKET_PRECON_SCRAPER.md#price-every-product-with-the-shopping-wizards-buyer-filters).
+
 ## Cardmarket seller offers and wants lists
 
 ```bash

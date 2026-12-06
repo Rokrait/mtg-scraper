@@ -226,6 +226,105 @@ Chrome may emit background-service messages such as `DEPRECATED_ENDPOINT` or
 Cardmarket scraper errors; automatic Chrome mode suppresses those messages so
 the scraper log stays focused on scraping progress.
 
+## Price every product with the Shopping Wizard's buyer filters
+
+The category scrape records each product's **unfiltered** "From" price: the
+cheapest offer in any language, condition, seller country or reputation. A
+dedicated command opens every product page with exactly the buyer filters the
+Shopping Wizard uses, so the number shown next to a precon can be compared with
+the value of its singles:
+
+```bash
+cd ~/personal/mtg/mtg-scraper
+source .venv/bin/activate
+
+# price all products, refreshing the category catalog first
+PYTHONPATH=. python scripts/scrape_cardmarket_precon_prices.py \
+  --launch-chrome \
+  --refresh-catalog
+```
+
+`just precon-prices --launch-chrome --refresh-catalog` and
+`make precon-prices ARGS="--launch-chrome --refresh-catalog"` run the same
+command. The filters are imported from the Shopping Wizard
+(`DEFAULT_OFFER_FILTERS` in `mtg/deck/scrapers/cardmarket_shopping.py`):
+seller countries `1,2,35,8,12,7,17,23,10`, seller types `0,1,2`, reputation
+`4`, language `1`. For a sealed product page the condition filter is dropped
+because a sealed deck has one fixed condition; every other filter is unchanged.
+`--filters KEY=VALUE` (repeatable) overrides a filter for one run only.
+
+Useful options:
+
+```text
+--catalog PATH            product URLs from this category JSON (default var/output/cardmarket_preconstructed_decks.json)
+--refresh-catalog         re-run scrape_cardmarket_precons.py first
+--products PATH           a file with one product URL per line (a subset)
+--match TEXT              only products whose URL, name or expansion contains TEXT
+--max-age-days N          skip products priced less than N days ago (0 re-reads all)
+--filters KEY=VALUE       override a buyer filter for this run
+--output PATH             default var/output/cardmarket_precon_prices.json
+```
+
+The browser flags are the same as the category scraper
+(`--launch-chrome`, `--chrome-cdp-url`, `--browser-profile`,
+`--browser-wait`, `--challenge-wait`, `--delay`). Complete a Cloudflare
+challenge in the launched Chrome if Cardmarket shows one.
+
+### Output and resume
+
+The output has one record per canonical product URL (query string removed, any
+site language normalised to `/en/`):
+
+```json
+{
+  "complete": true,
+  "shipping_included": false,
+  "filters": {"sellerCountry": "1,2,35,8,12,7,17,23,10", "language": "1"},
+  "products": {
+    "https://www.cardmarket.com/en/Magic/Products/Preconstructed-Decks/...": {
+      "url": "https://www.cardmarket.com/en/Magic/Products/Preconstructed-Decks/...",
+      "name": "Enduring Enchantments",
+      "expansion": "Commander Masters",
+      "scraped_at": "2026-12-06T12:00:00+00:00",
+      "filters": {"sellerCountry": "1,2,35,8,12,7,17,23,10", "language": "1"},
+      "offers": 7,
+      "cheapest_eur": 31.5,
+      "median3_eur": 34.9,
+      "seller_country": "Germany",
+      "seller_language": "English",
+      "seller_condition": "Near Mint",
+      "trend_eur": 36.2,
+      "avg30_eur": 35.1,
+      "from_eur": 28.5,
+      "status": "ok",
+      "shipping_included": false
+    }
+  }
+}
+```
+
+`median3_eur` is the median of the three cheapest filtered offers and is only
+present with at least three offers. `status` is `ok`,
+`no-offers-with-filters`, `challenge` or `error` (with a `message`).
+**Shipping is not included in any price.**
+
+The file is rewritten atomically after every product, so an interrupted run
+continues where it stopped; `--max-age-days` also skips recent products. A
+subset run (`--products`/`--match`) keeps every previous record and leaves
+`complete` false. `complete` only becomes true after a full run with no
+challenge or error, so an incomplete run never masquerades as a fresh price
+list.
+
+### Refresh sequence
+
+```bash
+cd ~/personal/mtg/mtg-scraper && source .venv/bin/activate
+PYTHONPATH=. python scripts/scrape_cardmarket_precon_prices.py --launch-chrome --refresh-catalog
+cd ~/personal/mtg/mtg-builder && docker compose stop backend
+cd ~/personal/mtg/mtg-db && .venv/bin/python -m mtg_artdb ingest-precon
+cd ~/personal/mtg/mtg-builder && docker compose start backend
+```
+
 ## Update the HTML catalog after scraping
 
 Wait until the JSON contains:

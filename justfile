@@ -74,6 +74,11 @@ wants-profile:
 test:
     make --no-print-directory test
 
+# Price every precon product with the Shopping Wizard's buyer filters (resumable):
+# `just precon-prices --launch-chrome --refresh-catalog`
+precon-prices *args:
+    make --no-print-directory precon-prices ARGS="{{args}}"
+
 # EDHREC: scrape every card of the mtg-db (1 req/s, resumable): `just edhrec-cards`, test: `just edhrec-cards --limit 25 --shuffle 1`
 # `just edhrec-cards -f` forces a re-scrape of every existing page (`--force`, synonym `--refresh`)
 edhrec-cards *args:

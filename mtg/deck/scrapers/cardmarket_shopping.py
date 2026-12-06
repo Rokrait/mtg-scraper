@@ -97,6 +97,17 @@ DEFAULT_OFFER_FILTERS: tuple[tuple[str, str], ...] = (
 )
 
 
+def sealed_offer_filters(
+        filters: Iterable[tuple[str, str]]) -> list[tuple[str, str]]:
+    """The buyer filters a sealed product page can use (no condition filter).
+
+    A sealed deck has one fixed condition, so ``minCondition`` would only hide
+    offers.  ``offers_url`` and the precon price scrape both use this helper so
+    the recorded filters are exactly the query Cardmarket received.
+    """
+    return [item for item in filters if item[0] != "minCondition"]
+
+
 @dataclass(frozen=True)
 class Product:
     """One card/expansion pair found by the search (a Singles product page)."""
@@ -486,7 +497,7 @@ class CardmarketShoppingScraper(CardmarketFetcher):
         if is_precon_url(product_url):
             # a sealed deck has no condition, so that filter could hide offers;
             # the query string of the link itself (``?language=1``) is replaced
-            filters = [item for item in filters if item[0] != "minCondition"]
+            filters = sealed_offer_filters(filters)
             product_url = product_url.split("?", 1)[0]
         separator = "&" if urlsplit(product_url).query else "?"
         return f"{product_url}{separator}{urlencode(filters)}"
@@ -633,8 +644,14 @@ class CardmarketShoppingScraper(CardmarketFetcher):
         """Fetch one product page (all offers) and parse the offer rows."""
         return parse_singles_offers(self._offers_page(product.url))
 
-    def scrape_product_link(self, url: str) -> tuple[Product, list[SinglesOffer]]:
-        """Scrape an exact product link; card and expansion come from the page."""
+    def scrape_product_page(
+            self, url: str) -> tuple[Product, list[SinglesOffer], BeautifulSoup]:
+        """Fetch an exact product link once and return its page parsed too.
+
+        Callers that also need the product page itself (a precon's trend and
+        30-day average live outside the offer rows) use this instead of fetching
+        the same filtered URL twice.
+        """
         soup = self._offers_page(url)
         name, expansion = parse_product_header(soup)
         slug = SINGLES_PRODUCT_RE.search(url)
@@ -644,7 +661,12 @@ class CardmarketShoppingScraper(CardmarketFetcher):
                 slug.group(1).replace("-", " ") if slug
                 else "Preconstructed Decks" if is_precon_url(url) else ""),
             url=url)
-        return product, parse_singles_offers(soup)
+        return product, parse_singles_offers(soup), soup
+
+    def scrape_product_link(self, url: str) -> tuple[Product, list[SinglesOffer]]:
+        """Scrape an exact product link; card and expansion come from the page."""
+        product, offers, _ = self.scrape_product_page(url)
+        return product, offers
 
     def card_link_name(self, url: str) -> str:
         """The card name of a ``/Cards/`` overview link (falls back to the slug)."""
@@ -728,6 +750,7 @@ __all__ = [
     "parse_links",
     "split_wants",
     "parse_product_header",
+    "sealed_offer_filters",
     "Product",
     "SinglesOffer",
     "CardmarketShoppingScraper",

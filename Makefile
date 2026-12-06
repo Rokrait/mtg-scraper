@@ -28,7 +28,7 @@ NAME = $(if $(filter 0% 1% 2% 3% 4% 5% 6% 7% 8% 9%,$(LIST_DIR)),$(LIST_DIR)-)$(b
 LIST_FLAG = $$(if [ "$(suffix $(LIST))" = ".json" ]; then echo --wants-file; elif grep -v '^[[:space:]]*\#' "$(LIST)" | grep -q ';'; then echo --wants-file; elif grep -qs 'cardmarket\.com/' "$(LIST)"; then echo --links-file; else echo --wants-file; fi)
 
 .DEFAULT_GOAL := help
-.PHONY: help chrome wants wants-profile check-list scrape refresh price plan cart add best replan history shipping empty-cart cart-status test
+.PHONY: help chrome wants wants-profile check-list scrape refresh price plan cart add best replan history shipping empty-cart cart-status test precon-prices
 
 help:
 	@echo "Cardmarket buying workflow (LIST = wants file or links file)"
@@ -52,6 +52,12 @@ help:
 	@echo "  make wants [LISTS=\"Wishlist new\"]  export your Cardmarket wants lists to export/<DDMMYY>/<list>.json"
 	@echo "  make wants-profile                 copy your real Chrome profile (login), quit Chrome first"
 	@echo "  make test"
+	@echo "  make precon-prices ARGS=\"--launch-chrome --refresh-catalog\"  price precons with the wizard filters"
+
+# Price every precon product with the Shopping Wizard's buyer filters (resumable);
+# ARGS go to scripts/scrape_cardmarket_precon_prices.py.
+precon-prices:
+	$(RUN) scripts/scrape_cardmarket_precon_prices.py $(ARGS)
 
 # The scraper's own Chrome (profile + port 9222); log in to Cardmarket once.
 chrome:
