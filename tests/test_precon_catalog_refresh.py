@@ -99,3 +99,46 @@ def test_main_stops_with_an_error_when_the_refresh_is_incomplete(script, tmp_pat
     monkeypatch.setattr(script, "_targets", lambda _args: pytest.fail("must not price after a failed refresh"))
 
     assert script.main(["--refresh-catalog", "--catalog", str(catalog)]) == 1
+
+
+@pytest.mark.parametrize(("extra", "complete", "ingests", "exit_code"), [
+    ([], True, True, 0),
+    ([], False, False, 1),
+    (["--match", "Deck"], False, False, 0),
+    (["--no-ingest"], True, False, 0),
+])
+def test_refresh_ingests_only_a_complete_full_scrape(
+        script, tmp_path, monkeypatch, extra, complete, ingests, exit_code):
+    catalog = tmp_path / "custom-catalog.json"
+    output = tmp_path / "custom-prices.json"
+    db_repo = tmp_path / "mtg-db"
+    (db_repo / "mtg_artdb").mkdir(parents=True)
+    monkeypatch.setattr(script, "REPO_ROOT", tmp_path / "mtg-scraper")
+    catalog.write_text(json.dumps(_catalog(True, 1)), encoding="utf-8")
+    monkeypatch.setattr(script, "_refresh_catalog", lambda args: True)
+    events = []
+
+    class Scraper:
+        def __init__(self, **kwargs):
+            pass
+
+        def close(self):
+            events.append("closed")
+
+    def scrape(scraper, targets, path, **kwargs):
+        events.append("scraped")
+        return {"products": {}, "complete": complete}
+
+    def run(command, *, cwd, check):
+        assert command == [
+            script.sys.executable, "-m", "mtg_artdb", "ingest-precon", "--update-cardmarket",
+            "--cardmarket", str(catalog), "--prices", str(output),
+        ]
+        assert cwd == db_repo and check
+        events.append("ingested")
+
+    monkeypatch.setattr(script, "CardmarketPreconPriceScraper", Scraper)
+    monkeypatch.setattr(script, "scrape_prices", scrape)
+    monkeypatch.setattr(script.subprocess, "run", run)
+    assert script.main(["--refresh-catalog", "--catalog", str(catalog), "--output", str(output), *extra]) == exit_code
+    assert events == ["scraped", "closed"] + (["ingested"] if ingests else [])

@@ -130,8 +130,8 @@ PYTHONPATH=. .venv/bin/python scripts/scrape_cardmarket_precons.py \
 
 **Refreshing precon prices for the app:** follow the
 [runbook](CARDMARKET_PRECON_SCRAPER.md#runbook-refresh-precon-sealed-prices-and-load-them-into-the-app)
-(one-time setup, `scrape_cardmarket_precon_prices.py --launch-chrome --refresh-catalog`,
-then `mtg-db ingest-precon` with the backend stopped).
+for Chrome setup and the refresh command. A completed full run with
+`--refresh-catalog` updates the sibling `mtg-db` checkout automatically.
 
 ### Precon prices with the Shopping Wizard's buyer filters
 
@@ -148,7 +148,7 @@ PYTHONPATH=. .venv/bin/python scripts/scrape_cardmarket_precon_prices.py \
 
 # later runs reuse the profile
 PYTHONPATH=. .venv/bin/python scripts/scrape_cardmarket_precon_prices.py \
-  --launch-chrome --refresh-catalog          # or: just precon-prices --launch-chrome
+  --launch-chrome --refresh-catalog          # or: just precon-prices --launch-chrome --refresh-catalog
 
 # a subset, e.g. after checking a few suspicious pages
 PYTHONPATH=. .venv/bin/python scripts/scrape_cardmarket_precon_prices.py \

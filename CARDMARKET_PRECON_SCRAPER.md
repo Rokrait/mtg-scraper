@@ -52,20 +52,16 @@ the Mac (Cardmarket needs the real Chrome); keep the Chrome window open.
      The scraper profile keeps the session and the saved password; later runs
      log in automatically.
 
-### Every refresh (3 steps)
+### Every refresh
 
 ```bash
-# 1) scrape: re-read the catalog from scratch, then price every product
 cd ~/personal/mtg/mtg-scraper && source .venv/bin/activate
 PYTHONPATH=. python scripts/scrape_cardmarket_precon_prices.py --launch-chrome --refresh-catalog
-
-# 2) load into mtg-db (stop the backend so nobody reads precon.db while it is rewritten)
-cd ~/personal/mtg/mtg-builder && docker compose stop backend
-cd ~/personal/mtg/mtg-db && .venv/bin/python -m mtg_artdb ingest-precon
-cd ~/personal/mtg/mtg-builder && docker compose start backend
-
-# 3) check: http://localhost:4300/precons shows the new prices with their date
 ```
+
+A complete run loads the refreshed prices and new Cardmarket products into the
+sibling `mtg-db` checkout. It updates SQLite in place and preserves imported
+decklists. Reload `http://localhost:4300/precons` to see the new data.
 
 `--refresh-catalog` re-scrapes the category with `--fresh` into a staging file
 (`var/output/.cardmarket_preconstructed_decks.refresh.json`) and only replaces
@@ -79,18 +75,20 @@ refresh from the staging file.
 
 ```bash
 # continue an interrupted price run (skip products priced in the last day)
-PYTHONPATH=. python scripts/scrape_cardmarket_precon_prices.py --launch-chrome --max-age-days 1
-
-# after a catalog refresh, price only products that are new or older than a day
 PYTHONPATH=. python scripts/scrape_cardmarket_precon_prices.py --launch-chrome --refresh-catalog --max-age-days 1
 
 # only some products (keeps every other price)
 PYTHONPATH=. python scripts/scrape_cardmarket_precon_prices.py --launch-chrome --match "Counter Blitz"
 ```
 
-The default `--max-age-days 0` re-prices every product. Always finish with
-step 2 (`ingest-precon` + backend restart), otherwise the app keeps the old
-prices.
+The default `--max-age-days 0` re-prices every product. Use `--no-ingest` to
+save the JSON files only. Subset runs also save JSON only. If the full scrape
+finished and the database step failed, retry the ingest from `mtg-db` using the
+saved checkpoints:
+
+```bash
+python3 -m mtg_artdb ingest-precon --update-cardmarket
+```
 
 ### What you see and what to do
 
@@ -422,7 +420,8 @@ Useful options:
 
 ```text
 --catalog PATH            product URLs from this category JSON (default var/output/cardmarket_preconstructed_decks.json)
---refresh-catalog         re-scrape the category from scratch first (staging file; replaces the catalog only when complete; resumes if interrupted)
+--refresh-catalog         refresh the category first and update mtg-db after a complete full run
+--no-ingest               keep the JSON files only
 --products PATH           a file with one product URL per line (a subset)
 --match TEXT              only products whose URL, name or expansion contains TEXT
 --max-age-days N          skip products priced less than N days ago (0 re-reads all)
@@ -483,7 +482,7 @@ list.
 ### Refresh sequence
 
 See [Runbook: refresh precon sealed prices and load them into the app](#runbook-refresh-precon-sealed-prices-and-load-them-into-the-app)
-at the top of this file (one-time setup, the 3 steps, variants, messages).
+at the top of this file for setup, refresh options and troubleshooting.
 
 ## Update the HTML catalog after scraping
 

@@ -318,6 +318,7 @@ def scrape_prices(
     products: dict[str, dict] = dict(previous.get("products") or {})
     run_filters = list(filters) if filters is not None else \
         sealed_offer_filters(scraper.offer_filters)
+    expected_filters = dict(run_filters)
     now = now or datetime.now(timezone.utc)
     failures = 0
     interrupted = False
@@ -326,7 +327,9 @@ def scrape_prices(
     try:
         for index, target in enumerate(targets, start=1):
             old = products.get(target.url)
-            if old and _is_recent(old, max_age_days, now):
+            if (old and old.get("status") in (STATUS_OK, STATUS_NO_OFFERS)
+                    and old.get("filters") == expected_filters
+                    and _is_recent(old, max_age_days, now)):
                 _log.info(
                     "Skipping %s: priced %s [%d/%d]",
                     target.name or target.url, old.get("scraped_at"), index, len(targets))

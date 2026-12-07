@@ -103,7 +103,8 @@ sets `complete: true`.
 ```text
 --catalog PATH            product URLs from this category JSON
                           (default var/output/cardmarket_preconstructed_decks.json)
---refresh-catalog         re-run the category scrape first
+--refresh-catalog         refresh the category first and update mtg-db after a complete full run
+--no-ingest               save the JSON files only
 --products PATH           one product URL per line
 --match TEXT              only URL/name/expansion containing TEXT
 --max-age-days N          skip products priced less than N days ago
@@ -119,15 +120,13 @@ around the same script.
 
 ## 3. Ingest into mtg-db
 
-The precon pages read `data/precon/<format>/precon.db`, built by mtg-db:
+A complete full run with `--refresh-catalog` updates the sibling `mtg-db`
+SQLite databases that the precon pages read. Reload the page after the command
+finishes. Use `--no-ingest` to save only JSON. To load saved checkpoints
+directly, run this from `mtg-db`:
 
 ```bash
-cd ~/personal/mtg/mtg-builder && docker compose stop backend
-
-cd ~/personal/mtg/mtg-db
-.venv/bin/python -m mtg_artdb ingest-precon
-
-cd ~/personal/mtg/mtg-builder && docker compose start backend
+python3 -m mtg_artdb ingest-precon --update-cardmarket
 ```
 
 `ingest-precon` reads the price file by default and matches products to decks

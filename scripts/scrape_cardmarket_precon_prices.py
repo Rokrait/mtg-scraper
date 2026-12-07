@@ -19,7 +19,8 @@ Examples from the repository root::
 Output is ``var/output/cardmarket_precon_prices.json`` (resumable, atomic).
 Shipping is not included in any price.  The output's ``complete`` flag is true
 only after a full run in which no product failed; a subset run never overwrites
-the prices of products it did not visit.
+the prices of products it did not visit. A completed full run with
+--refresh-catalog also updates the sibling mtg-db databases.
 """
 
 from __future__ import annotations
@@ -118,7 +119,7 @@ def _refresh_catalog(args: argparse.Namespace) -> bool:
     live catalog was replaced.
     """
     script = REPO_ROOT / "scripts" / "scrape_cardmarket_precons.py"
-    catalog = Path(args.catalog)
+    catalog = args.catalog.resolve()
     staging = catalog_staging_path(catalog)
     command = [
         sys.executable, str(script),
@@ -151,6 +152,21 @@ def _refresh_catalog(args: argparse.Namespace) -> bool:
     return _promote_staging(staging, catalog)
 
 
+def _ingest_prices(args: argparse.Namespace) -> None:
+    db_repo = REPO_ROOT.parent / "mtg-db"
+    if not (db_repo / "mtg_artdb").is_dir():
+        raise FileNotFoundError(f"expected the mtg-db checkout at {db_repo}")
+    _log.info("Loading the refreshed catalog and prices into mtg-db")
+    subprocess.run(
+        [
+            sys.executable, "-m", "mtg_artdb", "ingest-precon", "--update-cardmarket",
+            "--cardmarket", str(args.catalog.resolve()), "--prices", str(args.output.resolve()),
+        ],
+        cwd=db_repo,
+        check=True,
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -159,7 +175,10 @@ def build_parser() -> argparse.ArgumentParser:
              "(default: %(default)s)")
     parser.add_argument(
         "--refresh-catalog", action="store_true",
-        help="re-run scrape_cardmarket_precons.py before pricing")
+        help="refresh the category before pricing and update mtg-db after a complete full run")
+    parser.add_argument(
+        "--no-ingest", action="store_true",
+        help="with --refresh-catalog, save the scrape files without updating mtg-db")
     parser.add_argument(
         "--products", type=Path,
         help="file with one precon product URL per line (prices only these; "
@@ -276,11 +295,12 @@ def main(argv: list[str] | None = None) -> int:
         launch_chrome=args.launch_chrome,
         chrome_user_data_dir=args.chrome_user_data_dir)
 
+    full_run = not args.products and not args.match
     try:
         data = scrape_prices(
             scraper, targets, args.output,
             max_age_days=args.max_age_days,
-            full_run=not args.products and not args.match)
+            full_run=full_run)
     finally:
         scraper.close()
 
@@ -296,6 +316,16 @@ def main(argv: list[str] | None = None) -> int:
         "Wrote %d product(s) to %s: %d ok, %d no offers with filters, %d failed "
         "(complete=%s; shipping not included)",
         len(products), args.output, priced, no_offers, failed, data["complete"])
+    if args.refresh_catalog and full_run and not args.no_ingest:
+        if not data["complete"]:
+            _log.error("Price scrape incomplete. Resume it before loading prices into mtg-db.")
+            return 1
+        try:
+            _ingest_prices(args)
+        except (OSError, subprocess.CalledProcessError) as exc:
+            _log.error("Could not update mtg-db: %s. The scrape files were saved.", exc)
+            return 1
+        return 0
     return 1 if failed else 0
 
 
