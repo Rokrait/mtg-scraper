@@ -193,13 +193,14 @@ python3 -m scryfall_fetch verify --fix
 `TYPE` is `unique_artwork`, `default_cards`, `all_cards`, `oracle_tags` or
 `art_tags`. Details: [`docs/scryfall.md`](docs/scryfall.md).
 
-## Combo database (mtgpics.com)
+## Combo database (mtgpics.com + EDHREC)
 
 ```bash
 PYTHONPATH=. .venv/bin/python scripts/scrape_mtgpics_combos.py
-PYTHONPATH=. .venv/bin/python scripts/scrape_mtgpics_combos.py --max-pages 2
+PYTHONPATH=. .venv/bin/python scripts/scrape_edhrec_combos.py --colors colorless
+PYTHONPATH=. .venv/bin/python scripts/scrape_edhrec_combos.py   # all 32 colours
 
-cd ../mtg-db && python3 -m mtg_artdb ingest-combos
+cd ../mtg-db && python3 -m mtg_artdb refresh-combos
 ```
 
 Details: [`docs/combo-database.md`](docs/combo-database.md).
@@ -316,6 +317,7 @@ Run any script with `--help` for all options. The full option table is in
 | `scrape_mtgtop8_decks.py` | Scrape every deck of the catalogued tournaments. |
 | `scrape_mtgwtf_precons.py` | Scrape preconstructed decklists from mtg.wtf. |
 | `scrape_mtgpics_combos.py` | Scrape the mtgpics.com combo database. |
+| `scrape_edhrec_combos.py` | Scrape the EDHREC Commander combo database from `json.edhrec.com` (32 colour identities, per-colour completeness check). |
 | `update_preconstructed_catalog.py` | Merge Cardmarket availability into the precon catalog. |
 | `import_decks_to_sqlite.py` | Import exported deck JSONs into per-format SQLite. |
 | `migrate_deck_db.py` | Split a legacy single deck DB into per-format DBs. |
@@ -334,8 +336,8 @@ Run any script with `--help` for all options. The full option table is in
   sibling `../mtg-db/data`).
 - Scryfall bulk + images → `mtg-db/data/`.
 - Precon catalog / Cardmarket checkpoints → `mtg-db/data/precon-source/`.
-- Combo scrape → `var/output/mtgpics_combos.json`, then
-  `mtg-db/data/combos/combos.db`.
+- Combo scrapes → `var/output/mtgpics_combos.json` and
+  `var/output/edhrec_combos.json`, then `mtg-db/data/combos/combos.db`.
 - Caches, logs and JSON exports → this repo's `var/`.
 
 ## Detailed documentation
