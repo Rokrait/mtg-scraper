@@ -16,6 +16,73 @@ Both scrapes are resumable JSON checkpoints (`var/output/mtgpics_combos.json`
 and `var/output/edhrec_combos.json`), rewritten atomically after every page.
 An interrupted run resumes on the next page; `--fresh` starts over.
 
+## Command reference (what does what)
+
+| Goal | Command | Network | Writes |
+| --- | --- | --- | --- |
+| Everything: scrape both (resume) and rebuild the DB | `cd mtg-db && python3 -m mtg_artdb refresh-combos` | yes | both checkpoints, `combos.db` |
+| Everything from scratch | `… refresh-combos --fresh` | yes | same |
+| Only EDHREC (some colours) + ingest | `… refresh-combos --sources edhrec --colors azorius,simic` | yes | EDHREC checkpoint, `combos.db` |
+| Only mtgpics + ingest | `… refresh-combos --sources mtgpics` | yes | mtgpics checkpoint, `combos.db` |
+| Rebuild the DB from the saved checkpoints | `… refresh-combos --ingest-only` (or `ingest-combos`) | no | `combos.db` |
+| Ingest one source only | `… ingest-combos --source edhrec` | no | `combos.db` (that source only) |
+| Scrape EDHREC without ingest | `cd mtg-scraper && PYTHONPATH=. .venv/bin/python scripts/scrape_edhrec_combos.py` | yes | `var/output/edhrec_combos.json` |
+| Scrape mtgpics without ingest | `cd mtg-scraper && PYTHONPATH=. .venv/bin/python scripts/scrape_mtgpics_combos.py` | yes | `var/output/mtgpics_combos.json` |
+| Quick smoke test | `… refresh-combos --sources edhrec --colors colorless` (~825 combos, < 1 min) | yes | as above |
+
+Note: `ingest-combos --source edhrec` builds a DB with only the EDHREC rows; use the default (`all`) to keep both.
+
+### `refresh-combos` (mtg-db)
+
+| Option | Effect | Default |
+| --- | --- | --- |
+| `--sources mtgpics,edhrec` | which scrapers run (and are ingested) | both |
+| `--colors S` | EDHREC colour identities, comma-separated slugs (`colorless`, `mono-white` … `five-color`) | all 32 |
+| `--fresh` | ignore both checkpoints and scrape everything again | resume |
+| `--ingest-only` | skip scraping, rebuild `combos.db` from the checkpoints | off |
+| `--max-pages N` | at most N pages per scraper this run | until done |
+| `--delay S` / `--timeout S` | seconds between requests / per-request timeout | 1.0 / 30 |
+| `--scraper-dir P` / `--scraper-python P` | mtg-scraper checkout / its Python (env `MTG_SCRAPER_DIR` / `MTG_SCRAPER_PYTHON`) | `../mtg-scraper`, its `.venv/bin/python` |
+| `--verbose` | scraper debug logging | off |
+| `--db P` | combo database path | `data/combos/combos.db` |
+
+Order: scrape (each source resumes its checkpoint) → stop if a scraper failed → ingest → print totals per source
+and the EDHREC completeness summary (`azorius 2,751/2,751 ✓`, warning below 98 %).
+
+### `ingest-combos` (mtg-db)
+
+| Option | Effect | Default |
+| --- | --- | --- |
+| `--source mtgpics\|edhrec\|all` | which checkpoint(s) to ingest | `all` |
+| `--json P` | mtgpics checkpoint | `mtg-scraper/var/output/mtgpics_combos.json` |
+| `--edhrec-json P` | EDHREC checkpoint | `mtg-scraper/var/output/edhrec_combos.json` |
+| `--db P` | combo database path | `data/combos/combos.db` |
+
+### `scripts/scrape_edhrec_combos.py` (mtg-scraper)
+
+| Option | Effect | Default |
+| --- | --- | --- |
+| `--colors S` | colour-identity slugs to scrape | all 32 |
+| `--output P` | checkpoint JSON | `var/output/edhrec_combos.json` |
+| `--fresh` | ignore the checkpoint | resume |
+| `--max-pages N` | at most N pages this run | until done |
+| `--delay S` / `--timeout S` | request pacing / timeout | 1.0 / 30 |
+| `--verbose` | debug logging | off |
+
+### `scripts/scrape_mtgpics_combos.py` (mtg-scraper)
+
+| Option | Effect | Default |
+| --- | --- | --- |
+| `--query Q` | results query without `page_nb` | every classification, `rare_sel=M` |
+| `--output P` | checkpoint JSON | `var/output/mtgpics_combos.json` |
+| `--fresh` | ignore the checkpoint | resume |
+| `--max-pages N` | at most N pages this run | until the last page |
+| `--delay S` / `--timeout S` | request pacing / timeout | 1.0 / 30 |
+| `--verbose` | debug logging | off |
+
+Run times: mtgpics ≈ 1,900 pages ≈ 1 h; EDHREC ≈ 723 pages ≈ 15–20 min (1 request/s). Without `--fresh` a
+finished checkpoint is resumed and stops at once, so a "refresh" of old data needs `--fresh`.
+
 ## EDHREC data source
 
 EDHREC's pages are backed by static JSON on `json.edhrec.com`. For a colour

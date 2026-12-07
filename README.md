@@ -203,7 +203,8 @@ PYTHONPATH=. .venv/bin/python scripts/scrape_edhrec_combos.py   # all 32 colours
 cd ../mtg-db && python3 -m mtg_artdb refresh-combos
 ```
 
-Details: [`docs/combo-database.md`](docs/combo-database.md).
+Every command and option (what each does, defaults, run times): the command reference in
+[`docs/combo-database.md`](docs/combo-database.md#command-reference-what-does-what).
 
 ## eBay MTG auctions
 
