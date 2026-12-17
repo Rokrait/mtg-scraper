@@ -31,23 +31,31 @@ import argparse
 import json
 import logging
 import os
+import re
+import sqlite3
 import subprocess
 import sys
 import threading
+import unicodedata
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 _log = logging.getLogger("market_service")
 
 REPO = Path(__file__).resolve().parents[1]
 SEARCH_SCRIPT = REPO / "scripts" / "scrape_cardmarket_user_offers.py"
 WANTS_SCRIPT = REPO / "scripts" / "scrape_cardmarket_wants.py"
+WIZARD_SCRIPT = REPO / "scripts" / "run_shopping_wizard.py"
 MARKET_DIR = Path(os.environ.get("MARKET_DIR") or (REPO / "var" / "output" / "market"))
+OFFERS_DB = Path(
+    os.environ.get("CARDMARKET_OFFERS_DB")
+    or os.environ.get("MTG_SCRAPER_OFFERS_DB")
+    or (REPO / "var" / "output" / "cardmarket_offers.db"))
 CDP_DEFAULT = os.environ.get("MARKET_CDP_URL") or None
 
 MAX_JOBS = 30
@@ -268,6 +276,110 @@ def start_wants(inp: dict) -> dict:
                     lambda path: json.loads(path.read_text(encoding="utf-8")))
 
 
+def _normalize_cardmarket_name(name: str) -> str:
+    ascii_name = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode("ascii")
+    cleaned = re.sub(r"[^a-z0-9]+", " ", ascii_name.casefold())
+    return " ".join(cleaned.split())
+
+
+def _clean_wizard_cards(value: Any) -> list[dict[str, Any]]:
+    if not isinstance(value, list) or not value:
+        raise ValueError("cards must be a non-empty list")
+    cards: list[dict[str, Any]] = []
+    for index, raw in enumerate(value, start=1):
+        if not isinstance(raw, dict):
+            raise ValueError(f"card {index}: expected an object")
+        name = str(raw.get("name") or "").strip()
+        if not name:
+            raise ValueError(f"card {index}: missing card name")
+        quantity = raw.get("quantity", 1)
+        if isinstance(quantity, bool) or not isinstance(quantity, (int, float)):
+            raise ValueError(f"card {index}: invalid quantity")
+        qty = int(quantity)
+        if qty < 1:
+            raise ValueError(f"card {index}: quantity must be positive")
+        raw_printings = raw.get("printings") or []
+        if isinstance(raw_printings, str):
+            raw_printings = [raw_printings]
+        if not isinstance(raw_printings, list):
+            raise ValueError(f"card {index}: printings must be a list")
+        printings = []
+        for url in raw_printings:
+            text = str(url or "").strip()
+            if not text:
+                continue
+            if not re.match(r"^https?://", text, re.IGNORECASE):
+                raise ValueError(f"card {index}: printing must be a Cardmarket URL: {text!r}")
+            if text not in printings:
+                printings.append(text)
+        card: dict[str, Any] = {"name": name, "quantity": qty}
+        if printings:
+            card["printings"] = printings
+        cards.append(card)
+    return cards
+
+
+def start_wizard(inp: dict) -> dict:
+    cards = _clean_wizard_cards(inp.get("cards"))
+    if not WIZARD_SCRIPT.exists():
+        raise ValueError(f"Shopping wizard runner not found: {WIZARD_SCRIPT}")
+    MARKET_DIR.mkdir(parents=True, exist_ok=True)
+    token = uuid.uuid4().hex
+    wants_path = MARKET_DIR / f"wizard-{token}.json"
+    out_path = MARKET_DIR / f"plan-{token}.json"
+    wants_path.write_text(
+        json.dumps({"cards": cards}, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8")
+
+    args = [
+        sys.executable, str(WIZARD_SCRIPT),
+        "--wants-file", str(wants_path),
+        "--plan-out", str(out_path),
+        "--db", str(OFFERS_DB),
+        "--delay", str(inp.get("delay", 2)),
+    ]
+    if inp.get("refresh"):
+        args.append("--refresh")
+    if inp.get("estimate"):
+        args.append("--estimate")
+    if inp.get("maxAgeHours") is not None:
+        args += ["--max-age-hours", str(inp["maxAgeHours"])]
+    if inp.get("maxExpansions") is not None:
+        args += ["--max-expansions", str(int(inp["maxExpansions"]))]
+    if inp.get("skipScrape"):
+        args.append("--skip-scrape")
+    if inp.get("noShippingFromDb"):
+        args.append("--no-shipping-from-db")
+    if inp.get("languages"):
+        args += ["--languages", str(inp["languages"])]
+    args += _browser_args(inp)
+    return _run_job("wizard", args, [], len(cards), out_path,
+                    lambda path: json.loads(path.read_text(encoding="utf-8")))
+
+
+def card_products(name: str) -> dict:
+    card_name = name.strip()
+    if not card_name:
+        raise ValueError("name is required")
+    products: list[dict[str, str]] = []
+    if OFFERS_DB.is_file():
+        try:
+            conn = sqlite3.connect(f"file:{OFFERS_DB}?mode=ro", uri=True)
+            try:
+                rows = conn.execute(
+                    "SELECT p.expansion, p.url FROM products p "
+                    "JOIN cards c ON c.id = p.card_id "
+                    "WHERE c.normalized_name = ? "
+                    "ORDER BY p.expansion COLLATE NOCASE, p.url",
+                    (_normalize_cardmarket_name(card_name),)).fetchall()
+            finally:
+                conn.close()
+            products = [{"expansion": expansion, "url": url} for expansion, url in rows]
+        except sqlite3.Error as exc:
+            _log.warning("card products lookup failed: %s", exc)
+    return {"card": card_name, "products": products}
+
+
 def get_job(job_id: str) -> dict | None:
     with _LOCK:
         job = _JOBS.get(job_id)
@@ -312,7 +424,7 @@ def chrome_profile_action(inp: dict) -> dict:
 
 
 def status() -> dict:
-    script_exists = SEARCH_SCRIPT.exists() and WANTS_SCRIPT.exists()
+    script_exists = SEARCH_SCRIPT.exists() and WANTS_SCRIPT.exists() and WIZARD_SCRIPT.exists()
     return {
         "ready": script_exists,
         "python": sys.executable,
@@ -366,6 +478,12 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, status())
         elif path == "/jobs":
             self._send(200, {"jobs": list_jobs()})
+        elif path == "/card-products":
+            query = parse_qs(urlsplit(self.path).query)
+            try:
+                self._send(200, card_products(query.get("name", [""])[0]))
+            except ValueError as exc:
+                self._send(400, {"message": str(exc)})
         elif path.startswith("/jobs/"):
             job = get_job(path.split("/", 2)[2])
             self._send(200, job) if job else self._send(404, {"message": "Job not found"})
@@ -380,10 +498,14 @@ class Handler(BaseHTTPRequestHandler):
                 kind = body.get("kind")
                 if kind == "wants":
                     self._send(202, start_wants(body))
+                elif kind == "wizard":
+                    self._send(202, start_wizard(body))
                 else:
                     self._send(202, start_search(body))
             elif path == "/wants":
                 self._send(202, start_wants(body))
+            elif path == "/wizard":
+                self._send(202, start_wizard(body))
             elif path.startswith("/jobs/") and path.endswith("/cancel"):
                 job_id = path.split("/")[2]
                 if cancel_job(job_id):
