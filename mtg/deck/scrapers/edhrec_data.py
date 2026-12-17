@@ -47,6 +47,17 @@ COMMANDER_LEGALITIES = ("legal", "restricted", "banned")
 
 _URL_RE = re.compile(r"/(cards|tags)/([^?#]+)")
 
+# EDHREC card-list pages that are not /tags pages but should become tags in
+# mtg-db: slug -> (JSON page path, label, public page URL). They are written
+# under tags/ like any tag page, so ingest-edhrec and build-edhrec-tags pick
+# them up as edhrec:<slug> (e.g. edhrec:game-changers, edhrec:all-mana-rocks).
+# Note: tags/mana-rocks already exists and is the EDHREC Mana Rocks *theme*
+# page (cards played in those decks); all-mana-rocks is the actual card list.
+EXTRA_TAG_PAGES: dict[str, tuple[str, str, str]] = {
+    "all-mana-rocks": ("top/mana-artifacts", "All Mana Rocks", f"{SITE_URL}/mana-rocks"),
+    "game-changers": ("top/game-changers", "Game Changers", f"{SITE_URL}/game-changers"),
+}
+
 
 class Missing(Exception):
     """EDHREC has no page here (the JSON host answers 403 AccessDenied / 404)."""
@@ -117,7 +128,13 @@ def fetch_json(session: requests.Session, path: str, *, timeout: float = 30.0,
                 _log.warning("%s: HTTP %d (attempt %d/%d)", url, response.status_code, attempt + 1, retries)
             else:
                 response.raise_for_status()
-                return response.json()
+                payload = response.json()
+                # EDHREC answers 200 with a stub like {"redirect": "/cards/404"}
+                # for pages that do not exist (e.g. some banned cards).
+                if (isinstance(payload, dict) and "redirect" in payload
+                        and "container" not in payload and "header" not in payload):
+                    raise Missing(f"{url} -> {payload['redirect']}")
+                return payload
         time.sleep(2 ** attempt * 2)
     raise RuntimeError(f"giving up on {url}")
 
@@ -221,9 +238,14 @@ def parse_list_page(path: str, payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def parse_tag(path: str, payload: dict[str, Any]) -> dict[str, Any]:
-    """``path`` is everything below /tags: ``tokens``, ``tokens/budget``, ``artifacts/azorius/expensive``."""
-    page_url = f"{SITE_URL}/tags/{path}"
+def parse_tag(path: str, payload: dict[str, Any], *, name: str | None = None,
+              source_url: str | None = None) -> dict[str, Any]:
+    """``path`` is everything below /tags: ``tokens``, ``tokens/budget``, ``artifacts/azorius/expensive``.
+
+    ``name`` / ``source_url`` override the page header and URL for the extra
+    card-list pages in :data:`EXTRA_TAG_PAGES`.
+    """
+    page_url = source_url or f"{SITE_URL}/tags/{path}"
     return {
         "provider": PROVIDER,
         "kind": "tag",
@@ -231,7 +253,7 @@ def parse_tag(path: str, payload: dict[str, Any]) -> dict[str, Any]:
         "source_url": page_url,
         "fetched_at": _now(),
         "tag": {
-            "name": payload.get("header"),
+            "name": name or payload.get("header"),
             "budget_counts": payload.get("budget_counts"),
         },
         # decks per colour identity group, linking to the colour-filtered tag page
@@ -327,11 +349,16 @@ def scrape_card(slug: str, output_dir: Path = DEFAULT_OUTPUT_DIR, *, oracle_id: 
 def scrape_tag(tag_path: str, output_dir: Path = DEFAULT_OUTPUT_DIR, *, raw: bool = False,
                session: requests.Session | None = None, timeout: float = 30.0) -> Path:
     session = session or _session()
-    payload = fetch_json(session, f"tags/{tag_path}", timeout=timeout)
+    extra = EXTRA_TAG_PAGES.get(tag_path)
+    json_path = extra[0] if extra else f"tags/{tag_path}"
+    payload = fetch_json(session, json_path, timeout=timeout)
     if raw:
         _write_json(output_dir / "raw" / "tags" / f"{tag_path}.json", payload)
     path = output_dir / "tags" / f"{tag_path}.json"
-    _write_json(path, parse_tag(tag_path, payload))
+    _write_json(path, parse_tag(
+        tag_path, payload,
+        name=extra[1] if extra else None,
+        source_url=extra[2] if extra else None))
     return path
 
 
@@ -407,13 +434,19 @@ def scrape_db_cards(artdb: Path = DEFAULT_ARTDB, output_dir: Path = DEFAULT_OUTP
     return stats
 
 
-def scrape_tag_pages(links_tsv: Path = DEFAULT_LINKS_TSV, output_dir: Path = DEFAULT_OUTPUT_DIR, *,
-                     sitemap_only: bool = False, limit: int | None = None,
-                     shuffle_seed: int | None = None, refresh: bool = False,
-                     retry_missing: bool = False, raw: bool = False, delay: float = 1.0,
-                     timeout: float = 30.0) -> dict[str, int]:
-    """Scrape the tag pages of ``edhrec-links.tsv`` (base tag, colour and budget/expensive variants); resumable."""
-    paths = _sample(load_tag_paths(links_tsv, sitemap_only=sitemap_only), None, shuffle_seed)
+def all_tag_paths(links_tsv: Path = DEFAULT_LINKS_TSV, *, sitemap_only: bool = False) -> list[str]:
+    """Tag paths from ``edhrec-links.tsv`` plus the extra card-list tags (mana rocks, game changers)."""
+    paths = load_tag_paths(links_tsv, sitemap_only=sitemap_only)
+    extras = [key for key in EXTRA_TAG_PAGES if key not in paths]
+    return extras + paths
+
+
+def _scrape_tag_paths(paths: list[str], output_dir: Path, *, limit: int | None = None,
+                      shuffle_seed: int | None = None, refresh: bool = False,
+                      retry_missing: bool = False, raw: bool = False, delay: float = 1.0,
+                      timeout: float = 30.0) -> dict[str, int]:
+    """Scrape ``paths`` under ``tags/``; resumable, ``refresh`` re-scrapes existing files."""
+    paths = _sample(paths, None, shuffle_seed)
     missing_log = output_dir / "tags" / "_missing.jsonl"
     known_missing = set() if retry_missing else _read_missing(missing_log)
     session = _session()
@@ -443,6 +476,32 @@ def scrape_tag_pages(links_tsv: Path = DEFAULT_LINKS_TSV, output_dir: Path = DEF
     return stats
 
 
+def scrape_tag_pages(links_tsv: Path = DEFAULT_LINKS_TSV, output_dir: Path = DEFAULT_OUTPUT_DIR, *,
+                     sitemap_only: bool = False, limit: int | None = None,
+                     shuffle_seed: int | None = None, refresh: bool = False,
+                     retry_missing: bool = False, raw: bool = False, delay: float = 1.0,
+                     timeout: float = 30.0) -> dict[str, int]:
+    """Scrape the tag pages of ``edhrec-links.tsv`` (base tag, colour and budget/expensive variants); resumable."""
+    return _scrape_tag_paths(
+        all_tag_paths(links_tsv, sitemap_only=sitemap_only), output_dir,
+        limit=limit, shuffle_seed=shuffle_seed, refresh=refresh,
+        retry_missing=retry_missing, raw=raw, delay=delay, timeout=timeout)
+
+
+def scrape_extra_tag_pages(output_dir: Path = DEFAULT_OUTPUT_DIR, *, limit: int | None = None,
+                           shuffle_seed: int | None = None, refresh: bool = False,
+                           retry_missing: bool = False, raw: bool = False, delay: float = 1.0,
+                           timeout: float = 30.0) -> dict[str, int]:
+    """Scrape only the extra card-list tags (``EXTRA_TAG_PAGES``: all-mana-rocks, game-changers).
+
+    No limit by default; ``refresh=True`` re-scrapes existing files (-f/--refresh).
+    """
+    return _scrape_tag_paths(
+        list(EXTRA_TAG_PAGES), output_dir,
+        limit=limit, shuffle_seed=shuffle_seed, refresh=refresh,
+        retry_missing=retry_missing, raw=raw, delay=delay, timeout=timeout)
+
+
 def status(artdb: Path = DEFAULT_ARTDB, links_tsv: Path = DEFAULT_LINKS_TSV,
            output_dir: Path = DEFAULT_OUTPUT_DIR, *, sitemap_only: bool = False) -> dict[str, dict[str, int]]:
     """Progress of the card and tag crawls: done (file exists), missing (no EDHREC page), remaining."""
@@ -454,6 +513,7 @@ def status(artdb: Path = DEFAULT_ARTDB, links_tsv: Path = DEFAULT_LINKS_TSV,
     )
     card_missing = sum(1 for c in cards if c["oracle_id"] in missing)
     paths = load_tag_paths(links_tsv, sitemap_only=sitemap_only)
+    paths += [key for key in EXTRA_TAG_PAGES if key not in paths]
     tag_missing_keys = _read_missing(output_dir / "tags" / "_missing.jsonl")
     tag_done = sum(1 for p in paths if (output_dir / "tags" / f"{p}.json").exists())
     tag_missing = sum(1 for p in paths if p in tag_missing_keys)

@@ -51,6 +51,9 @@ def main(argv: list[str] | None = None) -> None:
                              "tag: budget/expensive and the 32 colour identities); resumable")
     parser.add_argument("--db-cards", action="store_true", help="scrape every commander-legal card of the DB")
     parser.add_argument("--all-tags", action="store_true", help="scrape every tag page of the links file")
+    parser.add_argument("--extra-tags", action="store_true",
+                        help="scrape only the extra card-list tags (all-mana-rocks, game-changers); "
+                             "no limit by default, -f/--refresh re-scrapes existing files")
     parser.add_argument("--status", action="store_true", help="show progress (done / missing / remaining) and exit")
     parser.add_argument("--sitemap-only", action="store_true", help="with --all-tags: only pages listed in the sitemap")
     parser.add_argument("--artdb", type=Path, default=ed.DEFAULT_ARTDB, help=f"card DB (default: {ed.DEFAULT_ARTDB})")
@@ -69,8 +72,9 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--timeout", type=float, default=30.0, help="per-request timeout in seconds")
     parser.add_argument("--verbose", action="store_true", help="debug logging")
     args = parser.parse_args(argv)
-    if not (args.card or args.tag or args.page or args.db_cards or args.all_tags or args.status):
-        parser.error("give --card, --tag, --page, --db-cards, --all-tags or --status")
+    if not (args.card or args.tag or args.page or args.db_cards or args.all_tags
+            or args.extra_tags or args.status):
+        parser.error("give --card, --tag, --page, --db-cards, --all-tags, --extra-tags or --status")
 
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                         format="%(asctime)s %(levelname)s %(message)s")
@@ -105,6 +109,8 @@ def main(argv: list[str] | None = None) -> None:
     if args.all_tags:
         print(json.dumps({"tags": ed.scrape_tag_pages(args.links_tsv, args.output_dir,
                                                        sitemap_only=args.sitemap_only, **common)}))
+    if args.extra_tags:
+        print(json.dumps({"tags": ed.scrape_extra_tag_pages(args.output_dir, **common)}))
 
 
 if __name__ == "__main__":

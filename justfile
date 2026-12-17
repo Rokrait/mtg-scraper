@@ -92,6 +92,10 @@ edhrec-tags *args:
 edhrec-tags-sitemap *args:
     make --no-print-directory edhrec-tags-sitemap ARGS="{{args}}"
 
+# EDHREC: only the extra card-list tags (all-mana-rocks, game-changers); no limit by default, -f/--refresh for a fresh rescrape
+edhrec-extra-tags *args:
+    make --no-print-directory edhrec-extra-tags ARGS="{{args}}"
+
 # EDHREC: progress of both crawls (done / missing / remaining)
 edhrec-status:
     make --no-print-directory edhrec-status

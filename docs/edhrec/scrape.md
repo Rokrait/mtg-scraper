@@ -12,8 +12,9 @@ Run every command from `mtg-scraper/`.
 | Command | What it scrapes | Output | Rough size |
 | --- | --- | --- | --- |
 | `just edhrec-cards` | Every Commander-legal card in the mtg-db (`--db-cards`). The EDHREC slug is built from the card name, e.g. `Talisman of Creativity` → `talisman-of-creativity`. | `var/output/edhrec/cards/<slug>.json` | ~32,200 cards |
-| `just edhrec-tags` | Every tag page in `mtg-db/docs/implementation/edhrec/edhrec-links.tsv`: base tags, colour variants and budget/expensive variants (`--all-tags`). | `var/output/edhrec/tags/<path>.json` | ~44,850 paths |
-| `just edhrec-tags-sitemap` | Only the tag pages EDHREC lists in its sitemap (`--all-tags --sitemap-only`); skips generated/unverified URLs. | Same as `edhrec-tags` | ~10,500 paths |
+| `just edhrec-tags` | Every tag page in `mtg-db/docs/implementation/edhrec/edhrec-links.tsv`: base tags, colour variants and budget/expensive variants (`--all-tags`), plus the extra card-list tags `all-mana-rocks` (`top/mana-artifacts`, https://edhrec.com/mana-rocks) and `game-changers` (`top/game-changers`, https://edhrec.com/game-changers). | `var/output/edhrec/tags/<path>.json` | ~44,850 paths |
+| `just edhrec-tags-sitemap` | Only the tag pages EDHREC lists in its sitemap (`--all-tags --sitemap-only`); skips generated/unverified URLs. Also includes `all-mana-rocks` and `game-changers`. | Same as `edhrec-tags` | ~10,500 paths |
+| `just edhrec-extra-tags` | Only the two extra card-list tags `all-mana-rocks` (https://edhrec.com/mana-rocks) and `game-changers` (https://edhrec.com/game-changers) (`--extra-tags`). No limit by default; `-f` forces a fresh re-scrape. | Same `tags/` files | 2 pages |
 | `just edhrec-status` | No scrape: shows total / done / missing / remaining for cards and tags. | Terminal output | — |
 
 All bulk runs are **resumable**: a page with an existing file is skipped, and
@@ -27,7 +28,20 @@ just edhrec-cards --limit 25 --shuffle 1   # scrape 25 random cards
 just edhrec-tags --limit 25 --shuffle 1    # scrape 25 random tag pages
 just edhrec-tags-sitemap --limit 25         # 25 sitemap tag pages
 just edhrec-status
+
+# only the two extra card tags (mana rocks and game changers), no limit by default:
+just edhrec-extra-tags
+# fresh re-scrape of both (-f/--refresh), still no limit:
+just edhrec-extra-tags -f
+# direct equivalent:
+PYTHONPATH=. .venv/bin/python scripts/scrape_edhrec.py --extra-tags -f
 ```
+
+The two extra tags are ingested as `edhrec:all-mana-rocks` (the strict
+mana-rock list) and `edhrec:game-changers`. They are separate from the existing
+`tags/mana-rocks` page (`edhrec:mana-rocks`), which is EDHREC's broader theme
+page for decks playing mana rocks. Without `-f` existing files are skipped
+(resumable); `--limit N` is optional and absent by default (scrapes both).
 
 `--limit` counts pages that are actually requested; already-finished and
 known-missing pages do not count against it.
@@ -91,9 +105,10 @@ Both bulk modes accept:
 
 | Option | Meaning |
 | --- | --- |
-| `--limit N` | Request at most N pages in this run (skipped pages do not count). |
+| `--limit N` | Request at most N pages in this run (skipped pages do not count; optional, no limit by default). |
 | `--shuffle SEED` | Visit pages in a random but repeatable order; ideal with `--limit` for test runs. |
-| `--refresh` | Re-scrape pages that already have an output file. |
+| `--refresh` / `-f` | Re-scrape pages that already have an output file. |
+| `--extra-tags` | Scrape only the extra card-list tags (`all-mana-rocks`, `game-changers`); supports `-f`, `--limit` and the other bulk options. |
 | `--retry-missing` | Retry pages recorded in `_missing.jsonl`. |
 | `--delay SECONDS` | Seconds between requests (default `1.0`). |
 | `--timeout SECONDS` | Per-request timeout (default `30`). |

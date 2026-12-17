@@ -170,6 +170,11 @@ edhrec-tags:
 edhrec-tags-sitemap:
 	@$(MAKE) --no-print-directory edhrec-tags ARGS="--sitemap-only $(ARGS)"
 
+# Only all-mana-rocks and game-changers, no limit by default; -f/--refresh for a fresh rescrape.
+edhrec-extra-tags:
+	@mkdir -p $(EDHREC_OUT)
+	$(RUN) scripts/scrape_edhrec.py --extra-tags $(ARGS) 2>&1 | tee -a $(EDHREC_OUT)/tags.log
+
 edhrec-status:
 	@$(RUN) scripts/scrape_edhrec.py --status $(ARGS)
 
